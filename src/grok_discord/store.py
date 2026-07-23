@@ -1,0 +1,100 @@
+"""SQLite map: Discord thread_id → Grok ACP session_id."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import aiosqlite
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS threads (
+    thread_id   INTEGER PRIMARY KEY,
+    session_id  TEXT    NOT NULL,
+    cwd         TEXT    NOT NULL,
+    model       TEXT,
+    title       TEXT,
+    created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
+    updated_at  TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+"""
+
+
+@dataclass
+class ThreadRecord:
+    thread_id: int
+    session_id: str
+    cwd: str
+    model: str | None
+    title: str | None
+
+
+class ThreadStore:
+    def __init__(self, db_path: Path) -> None:
+        self._path = db_path
+        self._db: aiosqlite.Connection | None = None
+
+    async def open(self) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._db = await aiosqlite.connect(self._path)
+        self._db.row_factory = aiosqlite.Row
+        await self._db.executescript(_SCHEMA)
+        await self._db.commit()
+
+    async def close(self) -> None:
+        if self._db is not None:
+            await self._db.close()
+            self._db = None
+
+    def _conn(self) -> aiosqlite.Connection:
+        if self._db is None:
+            raise RuntimeError("ThreadStore is not open")
+        return self._db
+
+    async def get(self, thread_id: int) -> ThreadRecord | None:
+        cur = await self._conn().execute(
+            "SELECT thread_id, session_id, cwd, model, title FROM threads WHERE thread_id = ?",
+            (thread_id,),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        return ThreadRecord(
+            thread_id=row["thread_id"],
+            session_id=row["session_id"],
+            cwd=row["cwd"],
+            model=row["model"],
+            title=row["title"],
+        )
+
+    async def save(
+        self,
+        thread_id: int,
+        session_id: str,
+        cwd: str,
+        *,
+        model: str | None = None,
+        title: str | None = None,
+    ) -> None:
+        await self._conn().execute(
+            """
+            INSERT INTO threads (thread_id, session_id, cwd, model, title)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(thread_id) DO UPDATE SET
+                session_id = excluded.session_id,
+                cwd = excluded.cwd,
+                model = COALESCE(excluded.model, threads.model),
+                title = COALESCE(excluded.title, threads.title),
+                updated_at = datetime('now')
+            """,
+            (thread_id, session_id, cwd, model, title),
+        )
+        await self._conn().commit()
+
+    async def delete(self, thread_id: int) -> bool:
+        cur = await self._conn().execute(
+            "DELETE FROM threads WHERE thread_id = ?",
+            (thread_id,),
+        )
+        await self._conn().commit()
+        return cur.rowcount > 0
