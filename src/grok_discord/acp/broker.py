@@ -26,6 +26,32 @@ class AcpError(RuntimeError):
         self.data = data
 
 
+def _pick_allow_option(params: dict[str, Any]) -> str:
+    """Choose an allow optionId from a permission request (prefer always)."""
+    options = params.get("options") if isinstance(params.get("options"), list) else []
+    preferred = ("allow_always", "allow-always", "allow_once", "allow-once")
+    by_kind: dict[str, str] = {}
+    by_id: dict[str, str] = {}
+    for opt in options:
+        if not isinstance(opt, dict):
+            continue
+        oid = str(opt.get("optionId") or "")
+        kind = str(opt.get("kind") or "")
+        if oid:
+            by_id[oid] = oid
+            if kind:
+                by_kind[kind] = oid
+    for key in preferred:
+        if key in by_kind:
+            return by_kind[key]
+        if key in by_id:
+            return by_id[key]
+    # First option, or hard-coded fallback
+    if options and isinstance(options[0], dict) and options[0].get("optionId"):
+        return str(options[0]["optionId"])
+    return "allow-once"
+
+
 def _normalize_stop(reason: str | None) -> StopReason:
     if not reason:
         return "unknown"
@@ -173,15 +199,20 @@ class AcpBroker:
             if self._proc.stderr is not None:
                 asyncio.create_task(self._drain_stderr(self._proc.stderr), name="acp-stderr")
 
+            # Do NOT advertise fs/terminal client capabilities. If we claim them,
+            # Grok issues fs/* and terminal/* RPCs to us and blocks the turn until
+            # we answer — Discord is not an IDE, so those hang forever after the
+            # first tool_call UI event. Empty caps force agent-side tools.
             result = await self.request(
                 "initialize",
                 {
                     "protocolVersion": 1,
-                    "clientCapabilities": {
-                        "fs": {"readTextFile": True, "writeTextFile": True},
-                        "terminal": True,
+                    "clientCapabilities": {},
+                    "clientInfo": {
+                        "name": "grok-discord",
+                        "title": "Grok Discord",
+                        "version": "0.1.0",
                     },
-                    "clientInfo": {"name": "grok-discord", "version": "0.1.0"},
                 },
             )
             self._capabilities = self._parse_capabilities(result if isinstance(result, dict) else {})
@@ -320,14 +351,30 @@ class AcpBroker:
                 )
             )
 
+            last_heartbeat = asyncio.get_running_loop().time()
             try:
                 while True:
                     if prompt_task.done() and q.empty():
                         break
                     try:
-                        item = await asyncio.wait_for(q.get(), timeout=0.05)
+                        item = await asyncio.wait_for(q.get(), timeout=1.0)
                     except TimeoutError:
                         if prompt_task.done() and q.empty():
+                            break
+                        # Periodic heartbeat so Discord status doesn't look frozen
+                        # during long tool/model phases with no session/update traffic.
+                        now = asyncio.get_running_loop().time()
+                        if on_update is not None and now - last_heartbeat >= 15.0:
+                            last_heartbeat = now
+                            await on_update(
+                                SessionUpdate(
+                                    session_id=session_id,
+                                    kind="heartbeat",
+                                    raw={"sessionUpdate": "heartbeat"},
+                                )
+                            )
+                        # Surface prompt failures early
+                        if prompt_task.done() and prompt_task.exception():
                             break
                         continue
                     if item is None:
@@ -346,6 +393,7 @@ class AcpBroker:
 
                     if on_update is not None:
                         await on_update(item)
+                        last_heartbeat = asyncio.get_running_loop().time()
 
                 result = await prompt_task
             finally:
@@ -408,8 +456,8 @@ class AcpBroker:
             self._pending.clear()
 
     async def _dispatch(self, msg: dict[str, Any]) -> None:
-        # Response
-        if "id" in msg and ("result" in msg or "error" in msg):
+        # Response to one of our requests
+        if "id" in msg and ("result" in msg or "error" in msg) and "method" not in msg:
             req_id = msg["id"]
             fut = self._pending.pop(req_id, None)
             if fut is None or fut.done():
@@ -424,31 +472,50 @@ class AcpBroker:
 
         method = msg.get("method")
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        req_id = msg.get("id")
 
-        # Server request (needs response) — permissions
-        if method == "session/request_permission" and "id" in msg:
-            await self._handle_permission(msg["id"], params)
+        # Server → client request (must always get a response or the agent blocks)
+        if method and req_id is not None and "result" not in msg and "error" not in msg:
+            if method == "session/request_permission":
+                await self._handle_permission(req_id, params)
+                return
+            logger.warning(
+                "Rejecting unsupported ACP server request method=%s id=%s",
+                method,
+                req_id,
+            )
+            await self._write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32601,
+                        "message": f"Method not supported by grok-discord: {method}",
+                    },
+                }
+            )
             return
 
         # Notifications
-        if method == "session/update":
+        if method in {"session/update", "_x.ai/session/update", "x.ai/session/update"}:
             update = parse_session_update(params)
+            # Also accept nested sessionUpdate on x.ai envelopes
             for q in list(self._session_queues.get(update.session_id, [])):
                 await q.put(update)
             return
 
         if method:
-            logger.debug("Unhandled ACP message method=%s", method)
+            logger.debug("Unhandled ACP notification method=%s", method)
 
-    async def _handle_permission(self, req_id: int, params: dict[str, Any]) -> None:
+    async def _handle_permission(self, req_id: int | str, params: dict[str, Any]) -> None:
         if self._permission_handler is not None:
             result = await self._permission_handler(params)
         else:
-            # Default: allow everything (always-approve gateway)
+            option_id = _pick_allow_option(params)
             result = {
                 "outcome": {
                     "outcome": "selected",
-                    "optionId": "allow-once",
+                    "optionId": option_id,
                 }
             }
         await self._write({"jsonrpc": "2.0", "id": req_id, "result": result})

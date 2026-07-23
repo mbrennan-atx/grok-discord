@@ -52,3 +52,18 @@ async def test_two_sessions_isolated(broker: AcpBroker) -> None:
     assert "alpha" in ra.answer_text
     assert "beta" in rb.answer_text
     assert "beta" not in ra.answer_text
+
+
+def test_pick_allow_prefers_always() -> None:
+    from grok_discord.acp.broker import _pick_allow_option
+
+    oid = _pick_allow_option(
+        {
+            "options": [
+                {"optionId": "reject-once", "kind": "reject_once"},
+                {"optionId": "allow-once", "kind": "allow_once"},
+                {"optionId": "allow-always", "kind": "allow_always"},
+            ]
+        }
+    )
+    assert oid == "allow-always"
