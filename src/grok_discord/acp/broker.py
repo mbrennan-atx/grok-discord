@@ -1,0 +1,481 @@
+"""JSON-RPC ACP client over a long-lived ``grok agent stdio`` process.
+
+One broker multiplexes many ACP sessions (one Discord thread each).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from collections.abc import AsyncIterator, Callable, Awaitable
+from pathlib import Path
+from typing import Any
+
+from .types import AcpCapabilities, SessionUpdate, StopReason, TurnResult
+
+logger = logging.getLogger(__name__)
+
+PermissionHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+
+
+class AcpError(RuntimeError):
+    def __init__(self, message: str, *, data: Any = None) -> None:
+        super().__init__(message)
+        self.data = data
+
+
+def _normalize_stop(reason: str | None) -> StopReason:
+    if not reason:
+        return "unknown"
+    key = reason.strip().lower().replace("-", "_")
+    # Headless sometimes uses EndTurn; ACP uses end_turn
+    aliases = {
+        "endturn": "end_turn",
+        "end_turn": "end_turn",
+        "cancelled": "cancelled",
+        "canceled": "cancelled",
+        "max_tokens": "max_tokens",
+        "max_turn_requests": "max_turn_requests",
+        "refusal": "refusal",
+    }
+    return aliases.get(key, "unknown")  # type: ignore[return-value]
+
+
+def parse_session_update(params: dict[str, Any]) -> SessionUpdate:
+    session_id = str(params.get("sessionId") or "")
+    update = params.get("update") or {}
+    if not isinstance(update, dict):
+        update = {}
+    kind = str(update.get("sessionUpdate") or "unknown")
+
+    text: str | None = None
+    content = update.get("content")
+    if isinstance(content, dict) and content.get("type") == "text":
+        text = content.get("text")
+    elif isinstance(content, str):
+        text = content
+
+    usage_used = usage_size = None
+    if kind == "usage_update":
+        usage_used = update.get("used")
+        usage_size = update.get("size")
+        if usage_used is not None:
+            usage_used = int(usage_used)
+        if usage_size is not None:
+            usage_size = int(usage_size)
+
+    return SessionUpdate(
+        session_id=session_id,
+        kind=kind,
+        raw=update,
+        text=text if isinstance(text, str) else None,
+        message_id=update.get("messageId"),
+        tool_call_id=update.get("toolCallId"),
+        tool_title=update.get("title"),
+        tool_kind=update.get("kind"),
+        tool_status=update.get("status"),
+        usage_used=usage_used,
+        usage_size=usage_size,
+    )
+
+
+class AcpBroker:
+    """Owns the Grok agent subprocess and JSON-RPC routing."""
+
+    def __init__(
+        self,
+        command: str = "grok",
+        *,
+        model: str | None = None,
+        always_approve: bool = True,
+        extra_args: list[str] | None = None,
+        env: dict[str, str] | None = None,
+        # Injectable process factory for tests (fake agent)
+        process_factory: Callable[..., Awaitable[asyncio.subprocess.Process]] | None = None,
+    ) -> None:
+        self.command = command
+        self.model = model
+        self.always_approve = always_approve
+        self.extra_args = list(extra_args or [])
+        self.env = env
+        self._process_factory = process_factory
+
+        self._proc: asyncio.subprocess.Process | None = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._next_id = 1
+        self._pending: dict[int, asyncio.Future[Any]] = {}
+        self._session_queues: dict[str, list[asyncio.Queue[SessionUpdate | None]]] = {}
+        self._capabilities = AcpCapabilities()
+        self._started = False
+        self._lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
+        # session_id → in-flight turn lock
+        self._turn_locks: dict[str, asyncio.Lock] = {}
+        self._permission_handler: PermissionHandler | None = None
+
+    @property
+    def capabilities(self) -> AcpCapabilities:
+        return self._capabilities
+
+    @property
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.returncode is None
+
+    def set_permission_handler(self, handler: PermissionHandler | None) -> None:
+        self._permission_handler = handler
+
+    def _turn_lock(self, session_id: str) -> asyncio.Lock:
+        lock = self._turn_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._turn_locks[session_id] = lock
+        return lock
+
+    def _build_argv(self) -> list[str]:
+        args = [self.command, "agent"]
+        if self.always_approve:
+            args.append("--always-approve")
+        args.append("--no-leader")
+        if self.model:
+            args.extend(["-m", self.model])
+        args.extend(self.extra_args)
+        args.append("stdio")
+        return args
+
+    async def start(self) -> AcpCapabilities:
+        async with self._lock:
+            if self.is_running and self._started:
+                return self._capabilities
+
+            argv = self._build_argv()
+            logger.info("Starting ACP agent: %s", " ".join(argv[:8]))
+
+            if self._process_factory is not None:
+                self._proc = await self._process_factory(argv)
+            else:
+                env = {**os.environ, **(self.env or {})}
+                self._proc = await asyncio.create_subprocess_exec(
+                    *argv,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                    limit=16 * 1024 * 1024,
+                )
+
+            assert self._proc.stdout is not None
+            self._reader_task = asyncio.create_task(
+                self._read_loop(), name="acp-broker-reader"
+            )
+            # Drain stderr in background so the pipe cannot fill
+            if self._proc.stderr is not None:
+                asyncio.create_task(self._drain_stderr(self._proc.stderr), name="acp-stderr")
+
+            result = await self.request(
+                "initialize",
+                {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": {"readTextFile": True, "writeTextFile": True},
+                        "terminal": True,
+                    },
+                    "clientInfo": {"name": "grok-discord", "version": "0.1.0"},
+                },
+            )
+            self._capabilities = self._parse_capabilities(result if isinstance(result, dict) else {})
+            self._started = True
+            logger.info(
+                "ACP initialized loadSession=%s resume=%s close=%s",
+                self._capabilities.load_session,
+                self._capabilities.resume,
+                self._capabilities.close,
+            )
+            return self._capabilities
+
+    async def stop(self) -> None:
+        async with self._lock:
+            self._started = False
+            proc = self._proc
+            self._proc = None
+            if self._reader_task is not None:
+                self._reader_task.cancel()
+                try:
+                    await self._reader_task
+                except asyncio.CancelledError:
+                    pass
+                self._reader_task = None
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(AcpError("broker stopped"))
+            self._pending.clear()
+            for queues in self._session_queues.values():
+                for q in queues:
+                    await q.put(None)
+            self._session_queues.clear()
+            if proc is not None and proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5)
+                except TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+
+    async def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        if self._proc is None or self._proc.stdin is None:
+            raise AcpError("agent process is not running")
+
+        req_id = self._next_id
+        self._next_id += 1
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] = loop.create_future()
+        self._pending[req_id] = fut
+
+        msg = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
+        await self._write(msg)
+
+        try:
+            return await asyncio.wait_for(fut, timeout=600)
+        except TimeoutError as exc:
+            self._pending.pop(req_id, None)
+            raise AcpError(f"RPC timeout: {method}") from exc
+
+    async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        msg = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+        await self._write(msg)
+
+    async def session_new(self, cwd: str | Path, *, meta: dict[str, Any] | None = None) -> str:
+        params: dict[str, Any] = {
+            "cwd": str(cwd),
+            "mcpServers": [],
+        }
+        if meta:
+            params["_meta"] = meta
+        result = await self.request("session/new", params)
+        if not isinstance(result, dict) or "sessionId" not in result:
+            raise AcpError("session/new missing sessionId", data=result)
+        return str(result["sessionId"])
+
+    async def session_resume(self, session_id: str, cwd: str | Path) -> None:
+        await self.request(
+            "session/resume",
+            {"sessionId": session_id, "cwd": str(cwd), "mcpServers": []},
+        )
+
+    async def session_load(self, session_id: str, cwd: str | Path) -> None:
+        """Load session; discard replayed history updates for Discord."""
+        # Subscribe a throwaway queue so replay does not leak into other waiters
+        q: asyncio.Queue[SessionUpdate | None] = asyncio.Queue()
+        self._session_queues.setdefault(session_id, []).append(q)
+        try:
+            await self.request(
+                "session/load",
+                {"sessionId": session_id, "cwd": str(cwd), "mcpServers": []},
+            )
+        finally:
+            queues = self._session_queues.get(session_id, [])
+            if q in queues:
+                queues.remove(q)
+            # Drain residual replay
+            while not q.empty():
+                q.get_nowait()
+
+    async def session_close(self, session_id: str) -> None:
+        if not self._capabilities.close:
+            return
+        try:
+            await self.request("session/close", {"sessionId": session_id})
+        except AcpError as exc:
+            logger.warning("session/close failed for %s: %s", session_id, exc)
+
+    async def cancel(self, session_id: str) -> None:
+        await self.notify("session/cancel", {"sessionId": session_id})
+
+    async def prompt_turn(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        on_update: Callable[[SessionUpdate], Awaitable[None]] | None = None,
+    ) -> TurnResult:
+        """Run one prompt turn; buffer answer text; invoke on_update for status."""
+        async with self._turn_lock(session_id):
+            q: asyncio.Queue[SessionUpdate | None] = asyncio.Queue()
+            self._session_queues.setdefault(session_id, []).append(q)
+
+            answer_parts: list[str] = []
+            thought_parts: list[str] = []
+            tool_titles: list[str] = []
+            usage_used: int | None = None
+            usage_size: int | None = None
+
+            prompt_task = asyncio.create_task(
+                self.request(
+                    "session/prompt",
+                    {
+                        "sessionId": session_id,
+                        "prompt": [{"type": "text", "text": text}],
+                    },
+                )
+            )
+
+            try:
+                while True:
+                    if prompt_task.done() and q.empty():
+                        break
+                    try:
+                        item = await asyncio.wait_for(q.get(), timeout=0.05)
+                    except TimeoutError:
+                        if prompt_task.done() and q.empty():
+                            break
+                        continue
+                    if item is None:
+                        break
+
+                    if item.kind == "agent_message_chunk" and item.text:
+                        answer_parts.append(item.text)
+                    elif item.kind == "agent_thought_chunk" and item.text:
+                        thought_parts.append(item.text)
+                    elif item.kind == "tool_call":
+                        if item.tool_title:
+                            tool_titles.append(item.tool_title)
+                    elif item.kind == "usage_update":
+                        usage_used = item.usage_used
+                        usage_size = item.usage_size
+
+                    if on_update is not None:
+                        await on_update(item)
+
+                result = await prompt_task
+            finally:
+                queues = self._session_queues.get(session_id, [])
+                if q in queues:
+                    queues.remove(q)
+                if not prompt_task.done():
+                    prompt_task.cancel()
+                    try:
+                        await prompt_task
+                    except (asyncio.CancelledError, AcpError):
+                        pass
+
+            stop: StopReason = "end_turn"
+            if isinstance(result, dict):
+                stop = _normalize_stop(result.get("stopReason"))
+
+            return TurnResult(
+                session_id=session_id,
+                stop_reason=stop,
+                answer_text="".join(answer_parts),
+                thought_text="".join(thought_parts),
+                tool_titles=tool_titles,
+                usage_used=usage_used,
+                usage_size=usage_size,
+            )
+
+    async def _write(self, msg: dict[str, Any]) -> None:
+        if self._proc is None or self._proc.stdin is None:
+            raise AcpError("agent process is not running")
+        line = json.dumps(msg, separators=(",", ":")) + "\n"
+        async with self._write_lock:
+            self._proc.stdin.write(line.encode("utf-8"))
+            await self._proc.stdin.drain()
+
+    async def _read_loop(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        try:
+            while True:
+                line = await self._proc.stdout.readline()
+                if not line:
+                    break
+                decoded = line.decode("utf-8", errors="replace").strip()
+                if not decoded:
+                    continue
+                try:
+                    msg = json.loads(decoded)
+                except json.JSONDecodeError:
+                    logger.warning("ACP non-JSON line: %s", decoded[:200])
+                    continue
+                await self._dispatch(msg)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("ACP reader crashed")
+        finally:
+            for fut in list(self._pending.values()):
+                if not fut.done():
+                    fut.set_exception(AcpError("agent stdout closed"))
+            self._pending.clear()
+
+    async def _dispatch(self, msg: dict[str, Any]) -> None:
+        # Response
+        if "id" in msg and ("result" in msg or "error" in msg):
+            req_id = msg["id"]
+            fut = self._pending.pop(req_id, None)
+            if fut is None or fut.done():
+                return
+            if "error" in msg:
+                err = msg["error"]
+                message = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+                fut.set_exception(AcpError(message, data=err))
+            else:
+                fut.set_result(msg.get("result"))
+            return
+
+        method = msg.get("method")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+        # Server request (needs response) — permissions
+        if method == "session/request_permission" and "id" in msg:
+            await self._handle_permission(msg["id"], params)
+            return
+
+        # Notifications
+        if method == "session/update":
+            update = parse_session_update(params)
+            for q in list(self._session_queues.get(update.session_id, [])):
+                await q.put(update)
+            return
+
+        if method:
+            logger.debug("Unhandled ACP message method=%s", method)
+
+    async def _handle_permission(self, req_id: int, params: dict[str, Any]) -> None:
+        if self._permission_handler is not None:
+            result = await self._permission_handler(params)
+        else:
+            # Default: allow everything (always-approve gateway)
+            result = {
+                "outcome": {
+                    "outcome": "selected",
+                    "optionId": "allow-once",
+                }
+            }
+        await self._write({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    logger.debug("grok agent stderr: %s", text)
+        except Exception:
+            logger.debug("stderr drain ended", exc_info=True)
+
+    @staticmethod
+    def _parse_capabilities(result: dict[str, Any]) -> AcpCapabilities:
+        agent = result.get("agentCapabilities") or result.get("capabilities") or {}
+        if not isinstance(agent, dict):
+            agent = {}
+        session_caps = agent.get("sessionCapabilities") or {}
+        if not isinstance(session_caps, dict):
+            session_caps = {}
+        return AcpCapabilities(
+            load_session=bool(agent.get("loadSession")),
+            resume="resume" in session_caps or bool(session_caps.get("resume")),
+            close="close" in session_caps or bool(session_caps.get("close")),
+            raw=result,
+        )
