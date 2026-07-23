@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from typing import TYPE_CHECKING
@@ -166,21 +167,47 @@ class GrokDiscordBot(commands.Bot):
 
         status_msg = await thread.send("⏳ Working…")
         tool_lines: list[str] = []
+        last_edit = 0.0
+        started = asyncio.get_running_loop().time()
+
+        async def _edit_status(body: str) -> None:
+            nonlocal last_edit
+            now = asyncio.get_running_loop().time()
+            # Discord: ~5 edits / 5s; stay well under that
+            if now - last_edit < 1.2 and not body.startswith("✅") and not body.startswith("❌"):
+                return
+            try:
+                await status_msg.edit(content=body[:1900])
+                last_edit = now
+            except discord.HTTPException:
+                logger.debug("status edit failed", exc_info=True)
 
         async def on_update(update: SessionUpdate) -> None:
             if update.kind == "tool_call" and update.tool_title:
                 tool_lines.append(f"• {update.tool_title}")
+            elif update.kind == "tool_call_update" and update.tool_status:
+                # annotate last matching tool line if possible
+                if update.tool_title:
+                    tool_lines.append(f"• {update.tool_title} ({update.tool_status})")
+                elif tool_lines and update.tool_status in {"completed", "failed", "in_progress"}:
+                    tool_lines[-1] = f"{tool_lines[-1]} → {update.tool_status}"
+            elif update.kind == "heartbeat":
+                elapsed = int(asyncio.get_running_loop().time() - started)
+                body = f"⏳ Still working… ({elapsed}s)\n" + "\n".join(tool_lines[-8:])
+                await _edit_status(body or f"⏳ Still working… ({elapsed}s)")
+                return
+
+            if tool_lines:
                 body = "⏳ Working…\n" + "\n".join(tool_lines[-8:])
-                try:
-                    await status_msg.edit(content=body[:1900])
-                except discord.HTTPException:
-                    logger.debug("status edit failed", exc_info=True)
+            else:
+                body = "⏳ Working…"
+            await _edit_status(body)
 
         try:
-            async with thread.typing():
-                result = await self.sessions.run_turn(
-                    thread.id, prompt, on_update=on_update
-                )
+            # Don't hold typing for the whole turn (can last minutes); pulse via heartbeat.
+            result = await self.sessions.run_turn(
+                thread.id, prompt, on_update=on_update
+            )
         except Exception as exc:
             logger.exception("Turn failed in thread %s", thread.id)
             try:
