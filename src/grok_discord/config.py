@@ -63,11 +63,9 @@ class Config:
         guild_raw = os.environ.get("DISCORD_GUILD_ID", "").strip()
         guild_id = int(guild_raw) if guild_raw.isdigit() else None
 
+        # Empty allowlist = any user in the home channel (same as ccdb without
+        # DISCORD_OWNER_ID). Set IDs to lock down once you know your snowflake.
         allow = _csv_ids(os.environ.get("DISCORD_ALLOW_USER_IDS"))
-        if not allow:
-            raise ValueError(
-                "DISCORD_ALLOW_USER_IDS is required (comma-separated user snowflakes)"
-            )
 
         model = os.environ.get("GROK_MODEL", "").strip() or None
         cwd = Path(os.environ.get("GROK_CWD", "/home/mbrennan/obsidian")).expanduser()
