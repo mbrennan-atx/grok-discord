@@ -78,6 +78,8 @@ class GrokDiscordBot(commands.Bot):
     # ── Access ────────────────────────────────────────────────────
 
     def _allowed(self, user_id: int) -> bool:
+        if not self.config.allow_user_ids:
+            return True
         return user_id in self.config.allow_user_ids
 
     def _in_home_channel(self, channel: discord.abc.Messageable) -> bool:
