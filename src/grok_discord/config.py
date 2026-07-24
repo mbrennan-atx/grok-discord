@@ -69,6 +69,9 @@ class Config:
 
     db_path: Path
     log_file: Path | None
+    # Directory attachments are downloaded into: {attachments_dir}/{thread_id}/{message_id}/{name}
+    attachments_dir: Path
+    attachments_max_bytes: int
 
     @classmethod
     def load(cls, env_file: str | Path | None = None) -> Config:
@@ -103,6 +106,12 @@ class Config:
         db = Path(os.environ.get("GROK_DISCORD_DB", "./data/threads.db")).expanduser()
         log_raw = os.environ.get("GROK_DISCORD_LOG_FILE", "").strip()
         log_file = Path(log_raw).expanduser() if log_raw else None
+        attachments_raw = os.environ.get("GROK_DISCORD_ATTACHMENTS_DIR", "").strip()
+        attachments_dir = (
+            Path(attachments_raw).expanduser() if attachments_raw else db.parent / "attachments"
+        )
+        attachments_max_mb = float(os.environ.get("GROK_DISCORD_ATTACHMENT_MAX_MB", "10"))
+        attachments_max_bytes = int(attachments_max_mb * 1024 * 1024)
 
         return cls(
             discord_token=token,
@@ -126,4 +135,6 @@ class Config:
             ),
             db_path=db,
             log_file=log_file,
+            attachments_dir=attachments_dir,
+            attachments_max_bytes=attachments_max_bytes,
         )

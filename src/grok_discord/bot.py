@@ -12,6 +12,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from grok_discord.acp import SessionUpdate
+from grok_discord.attachments import format_attachment_note, save_attachments
 from grok_discord.channel_context import wrap_user_prompt
 from grok_discord.commands.defs import (
     GROK_PASSTHROUGH,
@@ -356,8 +357,16 @@ class GrokDiscordBot(commands.Bot):
 
         prompt = content
         if message.attachments:
-            names = ", ".join(a.filename for a in message.attachments)
-            prompt = f"{prompt}\n\n[Attachments not yet forwarded: {names}]".strip()
+            saved, skipped = await save_attachments(
+                message.attachments,
+                base_dir=self.config.attachments_dir,
+                thread_id=channel.id,
+                message_id=message.id,
+                max_bytes=self.config.attachments_max_bytes,
+            )
+            note = format_attachment_note(saved, skipped)
+            if note:
+                prompt = f"{prompt}\n\n{note}".strip()
 
         await self._run_prompt(channel, prompt, author=message.author)
 
