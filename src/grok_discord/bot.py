@@ -12,7 +12,35 @@ from discord import app_commands
 from discord.ext import commands
 
 from grok_discord.acp import SessionUpdate
+from grok_discord.channel_context import wrap_user_prompt
+from grok_discord.commands.defs import (
+    GROK_PASSTHROUGH,
+    TEXT_COMMANDS,
+    help_text,
+    resolve_passthrough_prompt,
+)
+from grok_discord.commands.mcp_status import mcp_doctor_report
+from grok_discord.commands.models_catalog import (
+    fetch_catalog,
+    filter_for_autocomplete,
+    format_catalog,
+)
+from grok_discord.commands.pending_restart import (
+    consume_pending,
+    now_pending,
+    pending_path,
+)
+from grok_discord.commands.restart import restart_gateway
 from grok_discord.discord_ui.chunker import chunk_message, normalize_answer
+from grok_discord.discord_ui.status import TurnStatusView
+from grok_discord.thread_title import (
+    PROVISIONAL_THREAD_NAME,
+    extract_rename_directive,
+    fallback_title_from_prompt,
+    is_provisional_title,
+    rename_instruction,
+    sanitize_title,
+)
 
 if TYPE_CHECKING:
     from grok_discord.config import Config
@@ -20,7 +48,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_TEXT_COMMANDS = frozenset({"stop", "new", "clear", "status", "compact", "help"})
 _TEXT_CMD_RE = re.compile(r"^/([a-zA-Z][\w-]*)(?:\s+(.*))?$", re.DOTALL)
 
 
@@ -32,49 +59,248 @@ class GrokDiscordBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
         self.config = config
         self.sessions = sessions
+        # thread_id → rename attempts this process (cap fallback after N misses)
+        self._rename_attempts: dict[int, int] = {}
 
     async def setup_hook(self) -> None:
-        self.tree.add_command(
-            app_commands.Command(
-                name="stop",
-                description="Cancel the in-flight Grok turn",
-                callback=self._slash_stop,
+        self._register_slash_commands()
+        # Register in exactly one scope. Syncing the same names to both
+        # global and guild makes Discord show every command twice.
+        if self.config.discord_guild_id:
+            guild = discord.Object(id=self.config.discord_guild_id)
+            self.tree.copy_global_to(guild=guild)
+            g_synced = await self.tree.sync(guild=guild)
+            await self._clear_global_application_commands()
+            logger.info(
+                "Slash commands synced guild-only guild=%s count=%s "
+                "(global cleared to avoid duplicates)",
+                self.config.discord_guild_id,
+                len(g_synced),
             )
+        else:
+            synced = await self.tree.sync()
+            logger.info("Slash commands synced global count=%s", len(synced))
+
+    async def _clear_global_application_commands(self) -> None:
+        """PUT [] to the app's global command list (guild scope unchanged)."""
+        app_id = self.application_id
+        if app_id is None and self.user is not None:
+            app_id = self.user.id
+        if app_id is None:
+            logger.warning("Cannot clear global slash commands: no application_id yet")
+            return
+        route = discord.http.Route(
+            "PUT",
+            "/applications/{application_id}/commands",
+            application_id=app_id,
         )
-        self.tree.add_command(
-            app_commands.Command(
-                name="new",
-                description="Start a fresh Grok session in this thread",
-                callback=self._slash_new,
-            )
+        await self.http.request(route, json=[])
+        logger.info("Cleared global application commands")
+
+    def _register_slash_commands(self) -> None:
+        @self.tree.command(name="stop", description="Cancel the in-flight Grok turn")
+        async def stop(interaction: discord.Interaction) -> None:
+            await self._slash_stop(interaction)
+
+        @self.tree.command(
+            name="new", description="Start a fresh Grok session in this thread"
         )
-        self.tree.add_command(
-            app_commands.Command(
-                name="status",
-                description="Show Grok session status",
-                callback=self._slash_status,
-            )
+        async def new(interaction: discord.Interaction) -> None:
+            await self._slash_new(interaction)
+
+        @self.tree.command(
+            name="status", description="Gateway status for this thread (session map)"
         )
-        self.tree.add_command(
-            app_commands.Command(
-                name="compact",
-                description="Compact conversation context",
-                callback=self._slash_compact,
-            )
+        async def status(interaction: discord.Interaction) -> None:
+            await self._slash_status(interaction)
+
+        @self.tree.command(name="help", description="How to use grok-discord")
+        async def help_cmd(interaction: discord.Interaction) -> None:
+            await self._slash_help(interaction)
+
+        @self.tree.command(
+            name="restart", description="Restart the grok-discord gateway process"
         )
-        self.tree.add_command(
-            app_commands.Command(
-                name="help",
-                description="How to use grok-discord",
-                callback=self._slash_help,
-            )
+        async def restart(interaction: discord.Interaction) -> None:
+            await self._slash_restart(interaction)
+
+        @self.tree.command(
+            name="mcps",
+            description="MCP server health (grok mcp doctor); tools work in normal chat",
         )
-        await self.tree.sync()
-        logger.info("Slash commands synced")
+        @app_commands.describe(server="Optional server name (e.g. glean, slack)")
+        async def mcps(
+            interaction: discord.Interaction, server: str | None = None
+        ) -> None:
+            await self._slash_mcps(interaction, server=server or "")
+
+        # Explicit passthroughs (keep option names stable for Discord UX).
+        @self.tree.command(
+            name="session-info",
+            description="Grok session details (auth, model, turns, context)",
+        )
+        async def session_info(interaction: discord.Interaction) -> None:
+            await self._slash_passthrough(interaction, "session-info")
+
+        @self.tree.command(
+            name="context",
+            description="Context window breakdown for this Grok session",
+        )
+        async def context(interaction: discord.Interaction) -> None:
+            await self._slash_passthrough(interaction, "context")
+
+        @self.tree.command(
+            name="compact",
+            description="Compress conversation history to free context",
+        )
+        @app_commands.describe(note="Optional note about what to keep")
+        async def compact(
+            interaction: discord.Interaction, note: str | None = None
+        ) -> None:
+            await self._slash_passthrough(interaction, "compact", arg=note or "")
+
+        @self.tree.command(
+            name="model",
+            description="List CLI models (omit name) or switch model (with name)",
+        )
+        @app_commands.describe(
+            name="Model id (autocomplete). Omit to list all available models."
+        )
+        async def model(
+            interaction: discord.Interaction, name: str | None = None
+        ) -> None:
+            await self._slash_model(interaction, name=name or "")
+
+        @model.autocomplete("name")
+        async def model_name_autocomplete(
+            interaction: discord.Interaction, current: str
+        ) -> list[app_commands.Choice[str]]:
+            return await self._model_autocomplete(current)
+
+        @self.tree.command(
+            name="effort",
+            description="Show or set reasoning effort (low/medium/high/xhigh)",
+        )
+        @app_commands.describe(level="Effort level (omit to show current)")
+        async def effort(
+            interaction: discord.Interaction, level: str | None = None
+        ) -> None:
+            await self._slash_passthrough(interaction, "effort", arg=level or "")
+
+        @self.tree.command(
+            name="doctor", description="Grok environment / terminal diagnostic report"
+        )
+        async def doctor(interaction: discord.Interaction) -> None:
+            await self._slash_passthrough(interaction, "doctor")
+
+        # Ensure catalog and registered set stay aligned (tests + future adds).
+        registered = {c.name for c in self.tree.get_commands()}
+        expected = {"stop", "new", "status", "help", "restart", "mcps", "model"} | {
+            c.name for c in GROK_PASSTHROUGH
+        }
+        missing = expected - registered
+        if missing:
+            raise RuntimeError(f"slash commands not registered: {sorted(missing)}")
 
     async def on_ready(self) -> None:
         assert self.user is not None
         logger.info("Logged in as %s (%s)", self.user, self.user.id)
+        # Only act on the first ready (reconnects also fire on_ready).
+        if getattr(self, "_post_restart_done", False):
+            return
+        self._post_restart_done = True
+        asyncio.create_task(
+            self._handle_pending_restart_bump(),
+            name="post-restart-bump",
+        )
+
+    async def _handle_pending_restart_bump(self) -> None:
+        """If /restart left a marker, re-warm that thread's ACP session and post."""
+        path = pending_path(self.config.db_path)
+        pending = consume_pending(path)
+        if pending is None:
+            return
+        if pending.thread_id is None:
+            logger.info("Pending restart had no thread_id; nothing to bump")
+            return
+
+        thread_id = pending.thread_id
+        sid: str | None = pending.session_id
+        resume_note = "no prior session map"
+        try:
+            # Re-warm the Grok session that was attached to this thread.
+            sid = await self.sessions.ensure_session(thread_id)
+            resume_note = f"session `{sid}` resumed"
+        except Exception as exc:
+            logger.exception("Post-restart ensure_session failed for %s", thread_id)
+            resume_note = f"session warm failed: {exc}"
+
+        body = (
+            f"✅ **grok-discord** back online\n"
+            f"• trigger: `{pending.reason}`\n"
+            f"• {resume_note}\n"
+            f"• downtime ≈ {pending.age_s:.0f}s"
+        )
+        try:
+            channel = self.get_channel(thread_id) or await self.fetch_channel(thread_id)
+            if isinstance(channel, discord.Thread):
+                await channel.send(body)
+                logger.info(
+                    "Posted post-restart bump to thread %s session=%s",
+                    thread_id,
+                    sid,
+                )
+            else:
+                logger.warning(
+                    "Pending restart thread %s is not a Thread (got %s)",
+                    thread_id,
+                    type(channel).__name__,
+                )
+        except discord.HTTPException:
+            logger.exception("Failed to post post-restart bump to thread %s", thread_id)
+
+    async def _request_restart(
+        self,
+        *,
+        thread: discord.Thread | None,
+        user_id: int | None,
+        reason: str = "slash_restart",
+    ) -> str:
+        """Persist bump target, cancel in-flight turn, schedule clean exit."""
+        session_id: str | None = None
+        guild_id: int | None = None
+        parent_id: int | None = None
+        thread_id: int | None = None
+        if thread is not None:
+            thread_id = thread.id
+            guild_id = thread.guild.id if thread.guild else None
+            parent_id = thread.parent_id
+            rec = await self.sessions.store.get(thread.id)
+            if rec is not None:
+                session_id = rec.session_id
+
+        pending = now_pending(
+            thread_id=thread_id,
+            session_id=session_id,
+            user_id=user_id,
+            reason=reason,
+            guild_id=guild_id,
+            parent_channel_id=parent_id,
+        )
+
+        async def _cancel() -> None:
+            if thread_id is not None and self.sessions.is_busy(thread_id):
+                try:
+                    await self.sessions.cancel(thread_id)
+                except Exception:
+                    logger.exception("cancel before restart failed for %s", thread_id)
+
+        return await restart_gateway(
+            pending=pending,
+            db_path=self.config.db_path,
+            stop_coro=self.sessions.broker.stop,
+            cancel_coro=_cancel,
+        )
 
     # ── Access ────────────────────────────────────────────────────
 
@@ -84,11 +310,12 @@ class GrokDiscordBot(commands.Bot):
         return user_id in self.config.allow_user_ids
 
     def _in_home_channel(self, channel: discord.abc.Messageable) -> bool:
+        home = self.config.discord_channel_ids
         if isinstance(channel, discord.Thread):
             parent = channel.parent
-            return parent is not None and parent.id == self.config.discord_channel_id
+            return parent is not None and parent.id in home
         if isinstance(channel, (discord.TextChannel, discord.ForumChannel)):
-            return channel.id == self.config.discord_channel_id
+            return channel.id in home
         return False
 
     # ── Messages ──────────────────────────────────────────────────
@@ -108,20 +335,22 @@ class GrokDiscordBot(commands.Bot):
         channel = message.channel
         if not isinstance(channel, discord.Thread):
             if isinstance(channel, discord.TextChannel):
-                name = (content.split("\n", 1)[0][:80] or "grok").strip() or "grok"
-                channel = await message.create_thread(name=name)
+                # Provisional name only — first successful agent turn renames
+                # to a short topic summary (do not use the raw user message).
+                channel = await message.create_thread(name=PROVISIONAL_THREAD_NAME)
             else:
                 # Forum posts arrive as threads already
                 return
 
         if self.config.text_slash:
             m = _TEXT_CMD_RE.match(content)
-            if m and m.group(1).lower() in _TEXT_COMMANDS:
+            if m and m.group(1).lower() in TEXT_COMMANDS:
                 await self._dispatch_command(
                     channel,
                     m.group(1).lower(),
                     (m.group(2) or "").strip(),
                     reply=message.reply,
+                    author=message.author,
                 )
                 return
 
@@ -130,7 +359,7 @@ class GrokDiscordBot(commands.Bot):
             names = ", ".join(a.filename for a in message.attachments)
             prompt = f"{prompt}\n\n[Attachments not yet forwarded: {names}]".strip()
 
-        await self._run_prompt(channel, prompt)
+        await self._run_prompt(channel, prompt, author=message.author)
 
     async def _dispatch_command(
         self,
@@ -139,6 +368,7 @@ class GrokDiscordBot(commands.Bot):
         arg: str,
         *,
         reply,
+        author: discord.abc.User | None = None,
     ) -> None:
         if cmd == "stop":
             ok = await self.sessions.cancel(thread.id)
@@ -146,62 +376,177 @@ class GrokDiscordBot(commands.Bot):
             return
         if cmd in {"new", "clear"}:
             sid = await self.sessions.new_session(thread.id)
+            await self.sessions.store.set_title(thread.id, "")
+            self._rename_attempts.pop(thread.id, None)
             await reply(f"🔄 New session `{sid}`.")
             return
         if cmd == "status":
             st = await self.sessions.status(thread.id)
             await reply(self._format_status(st))
             return
-        if cmd == "compact":
-            prompt = f"/compact {arg}".strip() if arg else "/compact"
-            await self._run_prompt(thread, prompt)
-            return
         if cmd == "help":
             await reply(self._help_text())
             return
+        if cmd == "restart":
+            uid = int(author.id) if author is not None else None
+            msg = await self._request_restart(
+                thread=thread, user_id=uid, reason="text_restart"
+            )
+            await reply(msg)
+            return
+        if cmd in {"mcps", "mcp"}:
+            await self._reply_mcp_status(reply, server=arg)
+            return
+        if cmd in {"model", "models"}:
+            await self._reply_model_command(
+                thread, arg, reply=reply, author=author
+            )
+            return
 
-    async def _run_prompt(self, thread: discord.Thread, prompt: str) -> None:
+        prompt = resolve_passthrough_prompt(cmd, arg)
+        if prompt is not None:
+            await reply(f"↗ `{prompt}`")
+            await self._run_prompt(
+                thread, prompt, author=author, passthrough=True
+            )
+            return
+
+        await reply(f"Unknown command `/{cmd}`. Try `/help`.")
+
+    async def _needs_rename_prompt(self, thread_id: int, thread_name: str = "") -> bool:
+        if not self.config.auto_rename_threads:
+            return False
+        if self._rename_attempts.get(thread_id, 0) >= 3:
+            return False
+        record = await self.sessions.store.get(thread_id)
+        # Only a non-provisional stored title means rename already succeeded.
+        if record is not None and record.title and not is_provisional_title(record.title):
+            return False
+        # Discord name still placeholder / raw first message → keep asking.
+        if is_provisional_title(thread_name or (record.title if record else "")):
+            return True
+        # No record yet, or empty title after /new
+        return record is None or not (record.title or "").strip()
+
+    async def _apply_thread_rename(
+        self, thread: discord.Thread, title: str
+    ) -> str | None:
+        clean = sanitize_title(title)
+        if not clean:
+            return None
+        if clean == thread.name and not is_provisional_title(thread.name):
+            # Already good; still persist so we stop re-prompting
+            await self.sessions.store.set_title(thread.id, clean)
+            self._rename_attempts.pop(thread.id, None)
+            return clean
+        try:
+            await thread.edit(name=clean)
+        except discord.HTTPException:
+            logger.warning(
+                "Failed to rename thread %s → %r", thread.id, clean, exc_info=True
+            )
+            return None
+        await self.sessions.store.set_title(thread.id, clean)
+        self._rename_attempts.pop(thread.id, None)
+        logger.info("Renamed thread %s → %r", thread.id, clean)
+        return clean
+
+    async def _run_prompt(
+        self,
+        thread: discord.Thread,
+        prompt: str,
+        *,
+        author: discord.abc.User | None = None,
+        passthrough: bool = False,
+    ) -> None:
         if self.sessions.is_busy(thread.id):
             await thread.send("⏳ Already working in this thread. `/stop` to cancel.")
             return
 
-        status_msg = await thread.send("⏳ Working…")
-        tool_lines: list[str] = []
+        # Raw user text for rename fallback (before channel_context / rename wrap).
+        user_text_for_title = prompt if not passthrough else ""
+
+        # Grok slash builtins must stay bare (`/session-info`) so the agent shell
+        # can recognize them. Skip channel_context + rename injection.
+        if not passthrough and self.config.inject_channel_context:
+            author_name = ""
+            author_id = 0
+            if author is not None:
+                author_name = (
+                    getattr(author, "display_name", None) or getattr(author, "name", "") or ""
+                )
+                author_id = int(author.id)
+            parent_id = getattr(thread, "parent_id", None)
+            guild_id = thread.guild.id if thread.guild else None
+            prompt = wrap_user_prompt(
+                prompt,
+                thread_id=thread.id,
+                thread_name=thread.name or "",
+                author_name=author_name or "(unknown)",
+                author_id=author_id,
+                parent_channel_id=int(parent_id) if parent_id else None,
+                guild_id=int(guild_id) if guild_id else None,
+            )
+
+        ask_rename = (not passthrough) and await self._needs_rename_prompt(
+            thread.id, thread.name or ""
+        )
+        if ask_rename:
+            prompt = rename_instruction(thread.name) + prompt
+
+        status_view = TurnStatusView()
+        status_msg = await thread.send(status_view.render())
         last_edit = 0.0
+        last_body = status_view.render()
         started = asyncio.get_running_loop().time()
 
-        async def _edit_status(body: str) -> None:
-            nonlocal last_edit
+        async def _edit_status(body: str, *, force: bool = False) -> None:
+            nonlocal last_edit, last_body
+            if body == last_body and not force:
+                return
             now = asyncio.get_running_loop().time()
             # Discord: ~5 edits / 5s; stay well under that
-            if now - last_edit < 1.2 and not body.startswith("✅") and not body.startswith("❌"):
+            if (
+                not force
+                and now - last_edit < 1.2
+                and not body.startswith("✅")
+                and not body.startswith("❌")
+            ):
                 return
             try:
                 await status_msg.edit(content=body[:1900])
                 last_edit = now
+                last_body = body
             except discord.HTTPException:
                 logger.debug("status edit failed", exc_info=True)
 
         async def on_update(update: SessionUpdate) -> None:
-            if update.kind == "tool_call" and update.tool_title:
-                tool_lines.append(f"• {update.tool_title}")
-            elif update.kind == "tool_call_update" and update.tool_status:
-                # annotate last matching tool line if possible
-                if update.tool_title:
-                    tool_lines.append(f"• {update.tool_title} ({update.tool_status})")
-                elif tool_lines and update.tool_status in {"completed", "failed", "in_progress"}:
-                    tool_lines[-1] = f"{tool_lines[-1]} → {update.tool_status}"
+            if update.kind == "tool_call":
+                status_view.on_tool_call(
+                    tool_call_id=update.tool_call_id,
+                    title=update.tool_title,
+                    kind=update.tool_kind,
+                    status=update.tool_status,
+                )
+            elif update.kind == "tool_call_update":
+                status_view.on_tool_update(
+                    tool_call_id=update.tool_call_id,
+                    title=update.tool_title,
+                    kind=update.tool_kind,
+                    status=update.tool_status,
+                )
             elif update.kind == "heartbeat":
                 elapsed = int(asyncio.get_running_loop().time() - started)
-                body = f"⏳ Still working… ({elapsed}s)\n" + "\n".join(tool_lines[-8:])
-                await _edit_status(body or f"⏳ Still working… ({elapsed}s)")
+                await _edit_status(
+                    status_view.render(elapsed_s=elapsed, heartbeat=True),
+                    force=True,
+                )
+                return
+            else:
+                # thoughts / message chunks — don't thrash the status line
                 return
 
-            if tool_lines:
-                body = "⏳ Working…\n" + "\n".join(tool_lines[-8:])
-            else:
-                body = "⏳ Working…"
-            await _edit_status(body)
+            await _edit_status(status_view.render())
 
         try:
             # Don't hold typing for the whole turn (can last minutes); pulse via heartbeat.
@@ -217,8 +562,11 @@ class GrokDiscordBot(commands.Bot):
             return
 
         meta = f"✅ Done · {result.stop_reason}"
-        if result.tool_titles:
-            meta += f" · {len(result.tool_titles)} tools"
+        n_tools = status_view.tool_count or len(result.tool_titles)
+        if n_tools:
+            meta += f" · {n_tools} tools"
+        if status_view.failed:
+            meta += f" · {status_view.failed} failed"
         if result.usage_used is not None and result.usage_size:
             meta += f" · ctx {result.usage_used}/{result.usage_size}"
         try:
@@ -227,6 +575,41 @@ class GrokDiscordBot(commands.Bot):
             pass
 
         answer = normalize_answer(result.answer_text)
+        if ask_rename:
+            if answer:
+                answer, new_title = extract_rename_directive(answer)
+            else:
+                new_title = None
+            applied: str | None = None
+            if new_title:
+                applied = await self._apply_thread_rename(thread, new_title)
+            if not applied:
+                attempts = self._rename_attempts.get(thread.id, 0) + 1
+                self._rename_attempts[thread.id] = attempts
+                # After a few misses, fall back to a short title from the user text
+                # so we don't loop forever and still leave a usable thread name.
+                if attempts >= 3:
+                    fallback = fallback_title_from_prompt(user_text_for_title)
+                    if not fallback or is_provisional_title(fallback):
+                        fallback = sanitize_title(
+                            (thread.name or "chat")[:60]
+                        ) or "chat"
+                    applied = await self._apply_thread_rename(thread, fallback)
+                    if applied:
+                        logger.info(
+                            "Thread %s rename fallback after %s attempts → %r",
+                            thread.id,
+                            attempts,
+                            applied,
+                        )
+                # else: leave title empty / provisional so the next turn retries
+            if applied:
+                meta = f"{meta} · renamed → {applied}"
+                try:
+                    await status_msg.edit(content=meta[:1900])
+                except discord.HTTPException:
+                    pass
+
         if not answer:
             await thread.send(
                 "_Cancelled._" if result.stop_reason == "cancelled" else "_No text response._"
@@ -257,6 +640,8 @@ class GrokDiscordBot(commands.Bot):
             return
         await interaction.response.defer()
         sid = await self.sessions.new_session(thread.id)
+        # Allow rename prompt again on the next user message after /new
+        await self.sessions.store.set_title(thread.id, "")
         await interaction.followup.send(f"🔄 New session `{sid}`.")
 
     async def _slash_status(self, interaction: discord.Interaction) -> None:
@@ -275,17 +660,152 @@ class GrokDiscordBot(commands.Bot):
             st = await self.sessions.status(thread.id)
         await interaction.response.send_message(self._format_status(st))
 
-    async def _slash_compact(self, interaction: discord.Interaction) -> None:
+    async def _slash_help(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_message(self._help_text(), ephemeral=True)
+
+    async def _slash_restart(self, interaction: discord.Interaction) -> None:
+        if not await self._gate(interaction):
+            return
+        thread = (
+            interaction.channel
+            if isinstance(interaction.channel, discord.Thread)
+            else None
+        )
+        msg = await self._request_restart(
+            thread=thread,
+            user_id=int(interaction.user.id),
+            reason="slash_restart",
+        )
+        await interaction.response.send_message(msg)
+
+    async def _slash_mcps(
+        self, interaction: discord.Interaction, *, server: str = ""
+    ) -> None:
+        if not await self._gate(interaction):
+            return
+        await interaction.response.defer(thinking=True)
+        report = await mcp_doctor_report(
+            self.config.grok_command,
+            server=server.strip() or None,
+        )
+        # Discord 2000 limit; chunk if needed
+        chunks = chunk_message(report.text)
+        if not chunks:
+            await interaction.followup.send("_No MCP report._")
+            return
+        await interaction.followup.send(chunks[0])
+        for extra in chunks[1:]:
+            await interaction.followup.send(extra)
+
+    async def _reply_mcp_status(self, reply, *, server: str = "") -> None:
+        # Text-command path: reply may be message.reply (needs awaitable content).
+        await reply("🔌 Checking MCP servers…")
+        report = await mcp_doctor_report(
+            self.config.grok_command,
+            server=server.strip() or None,
+        )
+        # Prefer thread follow-up over reply chain when possible
+        for chunk in chunk_message(report.text) or ["_No MCP report._"]:
+            await reply(chunk)
+
+    async def _model_autocomplete(
+        self, current: str
+    ) -> list[app_commands.Choice[str]]:
+        try:
+            catalog = await fetch_catalog(self.config.grok_command)
+        except Exception:
+            logger.exception("model autocomplete catalog failed")
+            return []
+        ids = filter_for_autocomplete(catalog, current)
+        # Choice name/value max 100 chars
+        return [
+            app_commands.Choice(
+                name=(f"★ {mid}" if mid == catalog.default_id else mid)[:100],
+                value=mid[:100],
+            )
+            for mid in ids
+        ]
+
+    async def _slash_model(
+        self, interaction: discord.Interaction, *, name: str = ""
+    ) -> None:
+        if not await self._gate(interaction):
+            return
+        name = (name or "").strip()
+        if not name:
+            await interaction.response.defer(thinking=True)
+            text = await self._model_list_text()
+            chunks = chunk_message(text) or ["_No models._"]
+            await interaction.followup.send(chunks[0])
+            for extra in chunks[1:]:
+                await interaction.followup.send(extra)
+            return
+
+        thread = await self._require_thread(interaction)
+        if thread is None:
+            return
+        # Switch via ACP so the live session model changes.
+        prompt = f"/model {name}"
+        await interaction.response.send_message(f"↗ `{prompt}`")
+        await self._run_prompt(
+            thread, prompt, author=interaction.user, passthrough=True
+        )
+
+    async def _reply_model_command(
+        self,
+        thread: discord.Thread,
+        arg: str,
+        *,
+        reply,
+        author: discord.abc.User | None = None,
+    ) -> None:
+        arg = (arg or "").strip()
+        if not arg:
+            await reply("📋 Loading model catalog…")
+            text = await self._model_list_text()
+            for chunk in chunk_message(text) or ["_No models._"]:
+                await reply(chunk)
+            return
+        prompt = f"/model {arg}"
+        await reply(f"↗ `{prompt}`")
+        await self._run_prompt(thread, prompt, author=author, passthrough=True)
+
+    async def _model_list_text(self, *, query: str | None = None) -> str:
+        try:
+            catalog = await fetch_catalog(self.config.grok_command)
+        except Exception as exc:
+            logger.exception("fetch model catalog failed")
+            return f"❌ Failed to run `grok models`: {exc}"
+        if not catalog.models:
+            raw = (catalog.raw or "")[:1500]
+            return (
+                "❌ Could not parse any models from `grok models`.\n"
+                f"```\n{raw or '(empty)'}\n```"
+            )
+        return format_catalog(catalog, query=query)
+
+    async def _slash_passthrough(
+        self,
+        interaction: discord.Interaction,
+        cmd_name: str,
+        *,
+        arg: str = "",
+    ) -> None:
         if not await self._gate(interaction):
             return
         thread = await self._require_thread(interaction)
         if thread is None:
             return
-        await interaction.response.send_message("🗜️ Compacting…")
-        await self._run_prompt(thread, "/compact")
-
-    async def _slash_help(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_message(self._help_text(), ephemeral=True)
+        prompt = resolve_passthrough_prompt(cmd_name, arg)
+        if prompt is None:
+            await interaction.response.send_message(
+                f"Unknown passthrough `/{cmd_name}`.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(f"↗ `{prompt}`")
+        await self._run_prompt(
+            thread, prompt, author=interaction.user, passthrough=True
+        )
 
     async def _gate(self, interaction: discord.Interaction) -> bool:
         if not self._allowed(interaction.user.id):
@@ -311,14 +831,5 @@ class GrokDiscordBot(commands.Bot):
             f"**busy** {st.get('busy')} · **agent** {st.get('agent_running')}"
         )
 
-    @staticmethod
-    def _help_text() -> str:
-        return (
-            "**grok-discord** — Grok Build over ACP\n"
-            "• Chat in a thread under the home channel\n"
-            "• `/stop` — cancel turn\n"
-            "• `/new` — fresh session\n"
-            "• `/status` — session info\n"
-            "• `/compact` — compact context\n"
-            "• `/help` — this message"
-        )
+    def _help_text(self) -> str:
+        return help_text(home_channel_ids=self.config.discord_channel_ids)

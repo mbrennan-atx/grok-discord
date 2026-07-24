@@ -13,3 +13,7 @@ dist/
 build/
 .coverage
 htmlcov/
+
+# restart handoff marker
+data/pending_restart.json
+data/*.tmp

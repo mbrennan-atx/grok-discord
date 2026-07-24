@@ -1,0 +1,74 @@
+"""Mark Discord-origin turns so Grok can distinguish them from CLI/TUI chats.
+
+Two layers (both default on):
+
+1. **Session rules** — passed as ACP ``session/new`` ``_meta.rules`` (same as
+   ``grok --rules``). Appended to the system prompt for that session.
+2. **Per-turn envelope** — short header prepended to every user message so the
+   model still sees channel metadata after resume/load (rules only apply on
+   ``session/new``).
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+# Kept short: rules load every session; verbosity burns context.
+DISCORD_SESSION_RULES = """\
+# Channel: Discord (grok-discord gateway)
+
+You are talking to the user through **Discord**, not the Grok CLI/TUI.
+
+Implications:
+- Each Discord **thread** is one Grok session. History is this thread only.
+- Your final answer is posted as Discord messages (chunked). Prefer scannable
+  markdown; avoid huge single blocks and TUI-only formatting.
+- Tool/status updates may stream live; the user sees them as status edits.
+- Do not assume interactive terminal UX (no keybinds, no full-screen TUI).
+- Gateway slash commands (`/stop`, `/new`, `/status`, `/restart`, `/mcps`,
+  `/help`, and Grok passthroughs like `/session-info`, `/context`, `/compact`,
+  `/model`, `/effort`, `/doctor`) are handled by the gateway. MCP **tools**
+  (Glean, Slack, Jira, …) are available during normal chat via the Grok agent;
+  `/mcps` only reports server health. Only treat a leading `/…` as user prose
+  when it is clearly not one of those commands.
+- When a turn-level `<channel_context>` block is present, treat it as gateway
+  metadata (not user prose). Answer the user text after that block.
+"""
+
+
+def session_meta_rules() -> dict[str, Any]:
+    """ACP ``session/new`` ``_meta`` fragment."""
+    return {"rules": DISCORD_SESSION_RULES}
+
+
+def wrap_user_prompt(
+    user_text: str,
+    *,
+    thread_id: int,
+    thread_name: str,
+    author_name: str,
+    author_id: int,
+    parent_channel_id: int | None = None,
+    guild_id: int | None = None,
+) -> str:
+    """Prepend a compact machine-readable channel header to the user message."""
+    name = (thread_name or "").strip() or "(unnamed)"
+    author = (author_name or "").strip() or "(unknown)"
+    lines = [
+        "<channel_context>",
+        "channel: discord",
+        "gateway: grok-discord",
+        f"thread_id: {thread_id}",
+        f'thread_name: "{name}"',
+        f"author: {author} ({author_id})",
+    ]
+    if parent_channel_id is not None:
+        lines.append(f"parent_channel_id: {parent_channel_id}")
+    if guild_id is not None:
+        lines.append(f"guild_id: {guild_id}")
+    lines.append("</channel_context>")
+    header = "\n".join(lines)
+    body = user_text if user_text is not None else ""
+    if not body.strip():
+        return header
+    return f"{header}\n\n{body}"

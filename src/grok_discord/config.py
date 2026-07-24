@@ -26,9 +26,31 @@ def _csv_ids(value: str | None) -> frozenset[int]:
     return frozenset(out)
 
 
+def _load_channel_ids() -> frozenset[int]:
+    """Home channels: ``DISCORD_CHANNEL_ID`` (+ optional ``DISCORD_CHANNEL_IDS``).
+
+    ``DISCORD_CHANNEL_ID`` may be a single snowflake or a comma-separated list
+    (same shape as ccdb multi-channel). Extra IDs may also live in
+    ``DISCORD_CHANNEL_IDS`` for ccdb-compatible cutover.
+    """
+    primary = _csv_ids(os.environ.get("DISCORD_CHANNEL_ID"))
+    extra = _csv_ids(os.environ.get("DISCORD_CHANNEL_IDS"))
+    combined = primary | extra
+    if not combined:
+        raise ValueError(
+            "DISCORD_CHANNEL_ID must be a numeric snowflake "
+            "(or comma-separated list); optional DISCORD_CHANNEL_IDS for more"
+        )
+    return frozenset(combined)
+
+
 @dataclass(frozen=True)
 class Config:
     discord_token: str
+    # All home channel snowflakes (text + forum parents). Threads under any of
+    # these are answered.
+    discord_channel_ids: frozenset[int]
+    # First configured ID — logging / primary only; membership uses the set.
     discord_channel_id: int
     discord_guild_id: int | None
     allow_user_ids: frozenset[int]
@@ -41,6 +63,10 @@ class Config:
     max_parallel_turns: int
     show_thoughts: bool
     text_slash: bool
+    # Inject DISCORD_THREAD_RENAME instruction on first turn of each thread
+    auto_rename_threads: bool
+    # Tag turns as Discord-origin (session rules + per-turn <channel_context>)
+    inject_channel_context: bool
 
     db_path: Path
     log_file: Path | None
@@ -56,14 +82,15 @@ class Config:
         if not token:
             raise ValueError("DISCORD_BOT_TOKEN is required")
 
-        channel_raw = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
-        if not channel_raw.isdigit():
-            raise ValueError("DISCORD_CHANNEL_ID must be a numeric snowflake")
+        channel_ids = _load_channel_ids()
+        # Stable primary: prefer explicit DISCORD_CHANNEL_ID first token
+        primary_raw = (os.environ.get("DISCORD_CHANNEL_ID") or "").split(",")[0].strip()
+        primary = int(primary_raw) if primary_raw.isdigit() else next(iter(channel_ids))
 
         guild_raw = os.environ.get("DISCORD_GUILD_ID", "").strip()
         guild_id = int(guild_raw) if guild_raw.isdigit() else None
 
-        # Empty allowlist = any user in the home channel (same as ccdb without
+        # Empty allowlist = any user in a home channel (same as ccdb without
         # DISCORD_OWNER_ID). Set IDs to lock down once you know your snowflake.
         allow = _csv_ids(os.environ.get("DISCORD_ALLOW_USER_IDS"))
 
@@ -80,7 +107,8 @@ class Config:
 
         return cls(
             discord_token=token,
-            discord_channel_id=int(channel_raw),
+            discord_channel_ids=channel_ids,
+            discord_channel_id=primary,
             discord_guild_id=guild_id,
             allow_user_ids=allow,
             grok_command=os.environ.get("GROK_COMMAND", "grok").strip() or "grok",
@@ -91,6 +119,12 @@ class Config:
             max_parallel_turns=max(1, max_parallel),
             show_thoughts=_truthy(os.environ.get("GROK_SHOW_THOUGHTS"), default=False),
             text_slash=_truthy(os.environ.get("GROK_TEXT_SLASH"), default=True),
+            auto_rename_threads=_truthy(
+                os.environ.get("GROK_AUTO_RENAME_THREADS"), default=True
+            ),
+            inject_channel_context=_truthy(
+                os.environ.get("GROK_INJECT_CHANNEL_CONTEXT"), default=True
+            ),
             db_path=db,
             log_file=log_file,
         )
