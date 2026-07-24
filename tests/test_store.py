@@ -9,7 +9,7 @@ from grok_discord.store import ThreadStore
 async def test_store_roundtrip(tmp_path: Path) -> None:
     store = ThreadStore(tmp_path / "t.db")
     await store.open()
-    await store.save(111, "sess-abc", "/home/mbrennan/obsidian", model="hub-kimi-k2.6")
+    await store.save(111, "sess-abc", "/home/example/project", model="hub-kimi-k2.6")
     rec = await store.get(111)
     assert rec is not None
     assert rec.session_id == "sess-abc"

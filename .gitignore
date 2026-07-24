@@ -17,3 +17,7 @@ htmlcov/
 # restart handoff marker
 data/pending_restart.json
 data/*.tmp
+
+# Host-specific unit rendered by scripts/install-systemd.sh
+# (template is systemd/grok-discord.service.example)
+systemd/grok-discord.service
