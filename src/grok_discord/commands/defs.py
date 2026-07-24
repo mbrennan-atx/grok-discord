@@ -37,7 +37,7 @@ GATEWAY_COMMANDS: tuple[str, ...] = (
     "restart",
     "mcps",
     "mcp",  # text alias → same as /mcps
-    "model",  # list via grok models; switch still ACP-passthrough
+    "model",  # list via grok models; switch is gateway-owned session/set_model
     "models",  # text alias → list catalog
 )
 
@@ -61,7 +61,8 @@ GROK_PASSTHROUGH: tuple[PassthroughCmd, ...] = (
         arg_name="note",
         arg_description="Optional note about what to keep",
     ),
-    # /model is gateway-hybrid (catalog list + ACP switch) — not pure passthrough.
+    # /model is gateway-owned (catalog list + session/set_model RPC switch) —
+    # not pure passthrough, and no longer a chat-forwarded prompt on switch.
     PassthroughCmd(
         name="effort",
         grok_name="effort",
@@ -120,7 +121,8 @@ def help_text(*, home_channel_ids: frozenset[int]) -> str:
         "• `/status` — gateway session map (id, cwd, model, busy)",
         "• `/restart` — restart this gateway (systemd)",
         "• `/mcps [name]` — MCP server health (via `grok mcp doctor`)",
-        "• `/model [id]` — list all CLI models (omit id) or switch (with id / autocomplete)",
+        "• `/model [id]` — list all CLI models (omit id) or switch this "
+        "thread's live session (with id / autocomplete)",
         "• `/help` — this message",
         "",
         "**MCP tools in chat**",

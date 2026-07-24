@@ -110,6 +110,22 @@ class SessionService:
             finally:
                 self._busy.discard(thread_id)
 
+    async def switch_model(self, thread_id: int, model_id: str) -> str:
+        """Switch this thread's live ACP session to ``model_id``.
+
+        Ensures a session exists, calls the real ``session/set_model`` RPC
+        (not a chat passthrough), and persists the resolved model id to the
+        thread store. Raises :class:`AcpError` on failure (e.g. unknown
+        model id) — callers should surface that as an explicit error, not
+        forward the request to the model as chat.
+        """
+        session_id = await self.ensure_session(thread_id)
+        resolved = await self.broker.set_model(session_id, model_id)
+        record = await self.store.get(thread_id)
+        cwd = record.cwd if record else str(self.default_cwd)
+        await self.store.save(thread_id, session_id, cwd, model=resolved)
+        return resolved
+
     async def cancel(self, thread_id: int) -> bool:
         record = await self.store.get(thread_id)
         if record is None:
