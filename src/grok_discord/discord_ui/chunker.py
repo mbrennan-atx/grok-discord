@@ -1,7 +1,7 @@
 """Fence-aware Discord chunker (2000-char limit).
 
-Simplified port of ccdb's splitter: never split inside a fence when avoidable;
-close/reopen fences across chunks. GFM tables are fenced as monospace blocks.
+Never split inside a fence when avoidable; close/reopen fences across chunks.
+GFM tables are fenced as monospace blocks.
 """
 
 from __future__ import annotations
