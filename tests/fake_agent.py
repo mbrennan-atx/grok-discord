@@ -89,6 +89,24 @@ class FakeAcpAgent:
             self.cancelled.append(str(params.get("sessionId")))
             return out
 
+        if method == "session/set_model":
+            model_id = str(params.get("modelId") or "")
+            if model_id == "bogus-model":
+                out.append(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32602,
+                            "message": "Invalid params",
+                            "data": "unknown model id",
+                        },
+                    }
+                )
+            else:
+                result({"_meta": {"model": {"Ok": model_id}}})
+            return out
+
         if method == "session/prompt":
             sid = str(params.get("sessionId"))
             prompt = params.get("prompt") or []
@@ -238,6 +256,12 @@ for line in sys.stdin:
         sessions.pop(str(params.get("sessionId")), None); reply({})
     elif method == "session/cancel":
         pass
+    elif method == "session/set_model":
+        model_id = params.get("modelId") or ""
+        if model_id == "bogus-model":
+            reply(error={"code": -32602, "message": "Invalid params", "data": "unknown model id"})
+        else:
+            reply({"_meta": {"model": {"Ok": model_id}}})
     elif method == "session/prompt":
         s = str(params.get("sessionId"))
         prompt = params.get("prompt") or []

@@ -11,7 +11,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from grok_discord.acp import SessionUpdate
+from grok_discord.acp import AcpError, SessionUpdate
 from grok_discord.attachments import format_attachment_note, save_attachments
 from grok_discord.channel_context import wrap_user_prompt
 from grok_discord.commands.defs import (
@@ -753,12 +753,9 @@ class GrokDiscordBot(commands.Bot):
         thread = await self._require_thread(interaction)
         if thread is None:
             return
-        # Switch via ACP so the live session model changes.
-        prompt = f"/model {name}"
-        await interaction.response.send_message(f"↗ `{prompt}`")
-        await self._run_prompt(
-            thread, prompt, author=interaction.user, passthrough=True
-        )
+        await interaction.response.defer(thinking=True)
+        result = await self._switch_model(thread.id, name)
+        await interaction.followup.send(result)
 
     async def _reply_model_command(
         self,
@@ -775,9 +772,32 @@ class GrokDiscordBot(commands.Bot):
             for chunk in chunk_message(text) or ["_No models._"]:
                 await reply(chunk)
             return
-        prompt = f"/model {arg}"
-        await reply(f"↗ `{prompt}`")
-        await self._run_prompt(thread, prompt, author=author, passthrough=True)
+        result = await self._switch_model(thread.id, arg)
+        await reply(result)
+
+    async def _switch_model(self, thread_id: int, model_id: str) -> str:
+        """Validate ``model_id`` against the catalog and switch the live
+        ACP session via ``session/set_model`` — never forwarded as chat.
+        Returns a Discord-ready confirmation or error message.
+        """
+        try:
+            catalog = await fetch_catalog(self.config.grok_command)
+        except Exception:
+            logger.exception("fetch model catalog failed for /model switch")
+            catalog = None
+
+        if catalog is not None and catalog.models and model_id not in catalog.ids:
+            return (
+                f"❌ Unknown model `{model_id}`. Run `/model` with no id to list "
+                "valid ids."
+            )
+
+        try:
+            resolved = await self.sessions.switch_model(thread_id, model_id)
+        except AcpError as exc:
+            logger.warning("session/set_model failed for %s: %s", model_id, exc)
+            return f"❌ Could not switch to `{model_id}`: {exc}"
+        return f"✅ Switched to `{resolved}`."
 
     async def _model_list_text(self, *, query: str | None = None) -> str:
         try:

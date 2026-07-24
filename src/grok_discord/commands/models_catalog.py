@@ -1,7 +1,8 @@
 """Model catalog for Discord ``/model`` — mirrors CLI ``grok models``.
 
-Listing is gateway-local (shell out). Switching still goes through the ACP
-session as a bare ``/model <name>`` prompt so the live agent picks it up.
+Listing is gateway-local (shell out to ``grok models``). Switching is a
+gateway-owned ACP RPC (``session/set_model`` via ``SessionService.switch_model``)
+validated against this catalog — not a chat passthrough.
 """
 
 from __future__ import annotations
@@ -108,7 +109,8 @@ def format_catalog(catalog: ModelCatalog, *, query: str | None = None) -> str:
         lines.append(f"{mark} `{m.id}`{tag}")
     lines.append("")
     lines.append(
-        "Switch: `/model <id>` (autocomplete) or type `/model hub-kimi-k2.6` as text."
+        "Switch (this thread's live session): `/model <id>` (autocomplete) "
+        "or type `/model hub-kimi-k2.6` as text."
     )
     return "\n".join(lines)
 

@@ -313,6 +313,30 @@ class AcpBroker:
             while not q.empty():
                 q.get_nowait()
 
+    async def set_model(self, session_id: str, model_id: str) -> str:
+        """Switch the live session's model via ACP ``session/set_model``.
+
+        Returns the resolved model id on success. Raises :class:`AcpError` on
+        failure (e.g. unknown model id) — callers must not fall back to
+        forwarding the request as chat text.
+        """
+        result = await self.request(
+            "session/set_model",
+            {"sessionId": session_id, "modelId": model_id},
+        )
+        # Observed shape: {"_meta": {"model": {"Ok": "<resolved-id>"}}} or
+        # {"_meta": {"model": {"Err": "..."}}}. Tolerate a bare/empty result
+        # too (spec says response is otherwise empty on success).
+        meta = result.get("_meta") if isinstance(result, dict) else None
+        model_field = meta.get("model") if isinstance(meta, dict) else None
+        if isinstance(model_field, dict):
+            if "Err" in model_field:
+                raise AcpError(str(model_field["Err"]))
+            ok = model_field.get("Ok")
+            if isinstance(ok, str) and ok:
+                return ok
+        return model_id
+
     async def session_close(self, session_id: str) -> None:
         if not self._capabilities.close:
             return

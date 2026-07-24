@@ -211,7 +211,7 @@ CLI chats never see these.
 | `/session-info` | Grok session details (text alias: `/info`) |
 | `/context` | Context window breakdown |
 | `/compact [note]` | Compress history |
-| `/model [id]` | List CLI models, or switch when `id` given |
+| `/model [id]` | List CLI models, or switch this thread's live session when `id` given (gateway-owned `session/set_model` RPC — replies ✅/❌, never forwarded as chat) |
 | `/effort [level]` | Show or set reasoning effort |
 | `/doctor` | Grok diagnostic report |
 
