@@ -14,7 +14,8 @@ def test_passthrough_session_info():
 
 def test_passthrough_with_args():
     assert resolve_passthrough_prompt("compact", "keep auth") == "/compact keep auth"
-    # /model is gateway-hybrid (catalog list), not pure passthrough
+    # /model is gateway-owned (catalog list + session/set_model RPC switch),
+    # never a chat-forwarded prompt
     assert resolve_passthrough_prompt("model", "grok-4") is None
     assert resolve_passthrough_prompt("effort", "high") == "/effort high"
     assert resolve_passthrough_prompt("context") == "/context"

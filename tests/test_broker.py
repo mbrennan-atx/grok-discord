@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from fake_agent import spawn_fake_agent_process
 
-from grok_discord.acp.broker import AcpBroker
+from grok_discord.acp.broker import AcpBroker, AcpError
 
 
 @pytest.fixture
@@ -52,6 +52,20 @@ async def test_two_sessions_isolated(broker: AcpBroker) -> None:
     assert "alpha" in ra.answer_text
     assert "beta" in rb.answer_text
     assert "beta" not in ra.answer_text
+
+
+@pytest.mark.asyncio
+async def test_set_model_success(broker: AcpBroker) -> None:
+    sid = await broker.session_new("/tmp")
+    resolved = await broker.set_model(sid, "hub-claude-5-sonnet")
+    assert resolved == "hub-claude-5-sonnet"
+
+
+@pytest.mark.asyncio
+async def test_set_model_unknown_raises(broker: AcpBroker) -> None:
+    sid = await broker.session_new("/tmp")
+    with pytest.raises(AcpError):
+        await broker.set_model(sid, "bogus-model")
 
 
 def test_pick_allow_prefers_always() -> None:
