@@ -25,7 +25,7 @@ Discord thread  →  grok-discord  →  grok agent stdio (ACP)  →  ~/.grok
 ## Quick start
 
 ```bash
-git clone https://github.com/lehighwiz/grok-discord.git
+git clone https://github.com/mbrennan-atx/grok-discord.git
 cd grok-discord
 
 uv sync --group dev
