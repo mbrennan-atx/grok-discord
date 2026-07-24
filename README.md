@@ -67,6 +67,8 @@ Canonical list: **[`.env.example`](.env.example)**. Copy to `.env` (gitignored, 
 | `GROK_ANSWER_MODE` | no | `finalize` (default) or `live` |
 | `GROK_AUTO_RENAME_THREADS` | no | Default on |
 | `GROK_INJECT_CHANNEL_CONTEXT` | no | Default on |
+| `GROK_DISCORD_ATTACHMENTS_DIR` | no | Default: sibling `attachments/` next to `GROK_DISCORD_DB` (e.g. `./data/attachments`) |
+| `GROK_DISCORD_ATTACHMENT_MAX_MB` | no | Per-attachment size cap in MB; default `10`. Larger files are skipped, not downloaded |
 
 \*Empty allowlist is fine only on a **private** personal server. On a shared channel, lock it down.
 
@@ -76,6 +78,31 @@ Canonical list: **[`.env.example`](.env.example)**. Copy to `.env` (gitignored, 
 - Prefer a private server or channel + `DISCORD_ALLOW_USER_IDS`.
 - Never commit `.env`. Rotate the bot token if it leaks.
 - Only one process may use a given bot token at a time.
+
+## Attachments
+
+Files uploaded in a home-channel thread are downloaded and made available to
+the agent — not just mentioned by name.
+
+- Saved under `{GROK_DISCORD_ATTACHMENTS_DIR}/{thread_id}/{message_id}/{safe_filename}`
+  (default `./data/attachments/...`, gitignored — never committed).
+- Filenames are sanitized (path components stripped, unsafe characters
+  replaced) before writing to disk.
+- The agent prompt gets a note with the real, absolute path(s) instead of the
+  old `[Attachments not yet forwarded: ...]` stub, e.g.:
+
+  ```text
+  [Discord attachments saved]
+  - activity.csv → /home/you/grok-discord/data/attachments/123/456/activity.csv (12.3 KB, text/csv)
+  ```
+
+- Attachments over `GROK_DISCORD_ATTACHMENT_MAX_MB` (default 10 MB) are
+  skipped (not downloaded) and reported as skipped in the same note.
+- Known executable/script extensions (`.exe`, `.sh`, `.ps1`, `.jar`, …) are
+  still saved but flagged `[warning: executable/script file — treat as
+  untrusted]` in the note.
+- Nothing is auto-deleted today; clean up `data/attachments/` periodically if
+  disk usage matters for your deployment.
 
 ## Systemd install
 
