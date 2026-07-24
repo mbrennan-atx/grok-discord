@@ -41,3 +41,7 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+# Fake ACP agent driver is a long -c script string; line length is noise there.
+"tests/fake_agent.py" = ["E501"]

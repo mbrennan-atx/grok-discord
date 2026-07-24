@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import pytest
-
 from fake_agent import spawn_fake_agent_process
+
 from grok_discord.acp.broker import AcpBroker
 
 

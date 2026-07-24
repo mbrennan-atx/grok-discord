@@ -9,7 +9,7 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import AsyncIterator, Callable, Awaitable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -215,7 +215,8 @@ class AcpBroker:
                     },
                 },
             )
-            self._capabilities = self._parse_capabilities(result if isinstance(result, dict) else {})
+            caps_raw = result if isinstance(result, dict) else {}
+            self._capabilities = self._parse_capabilities(caps_raw)
             self._started = True
             logger.info(
                 "ACP initialized loadSession=%s resume=%s close=%s",

@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from grok_discord.commands.pending_restart import (
@@ -50,7 +50,7 @@ def test_stale_pending_is_dropped(tmp_path: Path) -> None:
         thread_id=1,
         session_id="x",
         user_id=1,
-        requested_at=(datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(),
+        requested_at=(datetime.now(UTC) - timedelta(hours=2)).isoformat(),
         reason="slash_restart",
         pid=1,
     )

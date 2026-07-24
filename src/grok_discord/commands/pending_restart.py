@@ -10,7 +10,7 @@ import json
 import logging
 import os
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -35,8 +35,8 @@ class PendingRestart:
         try:
             ts = datetime.fromisoformat(self.requested_at)
             if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            return max(0.0, (datetime.now(timezone.utc) - ts).total_seconds())
+                ts = ts.replace(tzinfo=UTC)
+            return max(0.0, (datetime.now(UTC) - ts).total_seconds())
         except ValueError:
             return float("inf")
 
@@ -127,7 +127,7 @@ def now_pending(
         thread_id=thread_id,
         session_id=session_id,
         user_id=user_id,
-        requested_at=datetime.now(timezone.utc).isoformat(),
+        requested_at=datetime.now(UTC).isoformat(),
         reason=reason,
         pid=os.getpid(),
         guild_id=guild_id,
