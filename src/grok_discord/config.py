@@ -29,9 +29,8 @@ def _csv_ids(value: str | None) -> frozenset[int]:
 def _load_channel_ids() -> frozenset[int]:
     """Home channels: ``DISCORD_CHANNEL_ID`` (+ optional ``DISCORD_CHANNEL_IDS``).
 
-    ``DISCORD_CHANNEL_ID`` may be a single snowflake or a comma-separated list
-    (same shape as ccdb multi-channel). Extra IDs may also live in
-    ``DISCORD_CHANNEL_IDS`` for ccdb-compatible cutover.
+    ``DISCORD_CHANNEL_ID`` may be a single snowflake or a comma-separated list.
+    Extra IDs may also live in ``DISCORD_CHANNEL_IDS``.
     """
     primary = _csv_ids(os.environ.get("DISCORD_CHANNEL_ID"))
     extra = _csv_ids(os.environ.get("DISCORD_CHANNEL_IDS"))
@@ -90,8 +89,7 @@ class Config:
         guild_raw = os.environ.get("DISCORD_GUILD_ID", "").strip()
         guild_id = int(guild_raw) if guild_raw.isdigit() else None
 
-        # Empty allowlist = any user in a home channel (same as ccdb without
-        # DISCORD_OWNER_ID). Set IDs to lock down once you know your snowflake.
+        # Empty allowlist = any user in a home channel. Set IDs to lock down.
         allow = _csv_ids(os.environ.get("DISCORD_ALLOW_USER_IDS"))
 
         model = os.environ.get("GROK_MODEL", "").strip() or None

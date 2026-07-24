@@ -204,7 +204,3 @@ uv run grok-discord
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-## Operator notes
-
-- [ccdb cutover](docs/ccdb-cutover.md) — migrating from an older Discord bridge on the same bot token
