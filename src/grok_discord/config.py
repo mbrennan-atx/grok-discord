@@ -95,7 +95,8 @@ class Config:
         allow = _csv_ids(os.environ.get("DISCORD_ALLOW_USER_IDS"))
 
         model = os.environ.get("GROK_MODEL", "").strip() or None
-        cwd = Path(os.environ.get("GROK_CWD", "/home/mbrennan/obsidian")).expanduser()
+        # Default to process cwd (set GROK_CWD for a vault/project root).
+        cwd = Path(os.environ.get("GROK_CWD", ".")).expanduser()
         answer_mode = os.environ.get("GROK_ANSWER_MODE", "finalize").strip().lower()
         if answer_mode not in {"finalize", "live"}:
             raise ValueError("GROK_ANSWER_MODE must be 'finalize' or 'live'")

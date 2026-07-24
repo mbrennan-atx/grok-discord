@@ -1,0 +1,43 @@
+# Template unit for grok-discord.
+# Prefer: ./scripts/install-systemd.sh
+# Or substitute placeholders and install yourself:
+#   __USER__         system account that runs the bot
+#   __HOME__         that user's home directory
+#   __INSTALL_DIR__  absolute path to this repo clone
+#   __LOCAL_BIN__    directory with grok (often __HOME__/.local/bin)
+#
+# System unit (default):
+#   sudo cp systemd/grok-discord.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now grok-discord.service
+#
+# User unit: use install-systemd.sh --user (different WantedBy / no User=).
+
+[Unit]
+Description=Grok Discord gateway (ACP)
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__INSTALL_DIR__
+EnvironmentFile=__INSTALL_DIR__/.env
+# Ensure ~/.local/bin is visible even though systemd does not source .bashrc
+Environment=PATH=__LOCAL_BIN__:/usr/local/bin:/usr/bin:/bin
+ExecStart=__INSTALL_DIR__/.venv/bin/grok-discord
+Restart=always
+RestartSec=2
+# Prefer a quick SIGTERM→exit so deploy scripts don't hang on stop.
+TimeoutStopSec=20
+KillMode=mixed
+KillSignal=SIGTERM
+StandardOutput=journal
+StandardError=journal
+
+ProtectSystem=strict
+ReadWritePaths=__HOME__ /tmp /var/tmp
+
+[Install]
+WantedBy=multi-user.target

@@ -3,7 +3,8 @@
 # Run from the grok-discord repo root. Requires sudo for systemd.
 set -euo pipefail
 
-CCDB_ENV="${CCDB_ENV:-/home/mbrennan/claude-code-discord-bridge/.env}"
+# Override with CCDB_ENV=/path/to/ccdb/.env if needed.
+CCDB_ENV="${CCDB_ENV:-$HOME/claude-code-discord-bridge/.env}"
 GD_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 GD_ENV="${GD_ENV:-$GD_ROOT/.env}"
 
