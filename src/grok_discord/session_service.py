@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from grok_discord.acp import AcpBroker, AcpError, SessionUpdate, TurnResult
+from grok_discord.channel_context import session_meta_rules
 from grok_discord.store import ThreadStore
 
 logger = logging.getLogger(__name__)
@@ -24,16 +25,23 @@ class SessionService:
         default_cwd: Path,
         default_model: str | None = None,
         max_parallel_turns: int = 4,
+        inject_channel_context: bool = True,
     ) -> None:
         self.broker = broker
         self.store = store
         self.default_cwd = default_cwd
         self.default_model = default_model
+        self.inject_channel_context = inject_channel_context
         self._global_sem = asyncio.Semaphore(max_parallel_turns)
         self._busy: set[int] = set()
 
     def is_busy(self, thread_id: int) -> bool:
         return thread_id in self._busy
+
+    def _new_session_meta(self) -> dict | None:
+        if not self.inject_channel_context:
+            return None
+        return session_meta_rules()
 
     async def ensure_session(self, thread_id: int, *, cwd: Path | None = None) -> str:
         await self.broker.start()
@@ -42,7 +50,9 @@ class SessionService:
         work_cwd = work_cwd.expanduser().resolve()
 
         if record is None:
-            session_id = await self.broker.session_new(work_cwd)
+            session_id = await self.broker.session_new(
+                work_cwd, meta=self._new_session_meta()
+            )
             await self.store.save(
                 thread_id,
                 session_id,
@@ -69,7 +79,9 @@ class SessionService:
                 record.session_id,
                 exc,
             )
-            session_id = await self.broker.session_new(work_cwd)
+            session_id = await self.broker.session_new(
+                work_cwd, meta=self._new_session_meta()
+            )
             await self.store.save(
                 thread_id,
                 session_id,
@@ -119,7 +131,9 @@ class SessionService:
                 pass
             await self.broker.session_close(record.session_id)
 
-        session_id = await self.broker.session_new(work_cwd)
+        session_id = await self.broker.session_new(
+            work_cwd, meta=self._new_session_meta()
+        )
         await self.store.save(
             thread_id,
             session_id,

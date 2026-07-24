@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import signal
 import sys
 from logging.handlers import RotatingFileHandler
 
@@ -47,20 +48,51 @@ async def _amain() -> None:
         default_cwd=config.grok_cwd,
         default_model=config.grok_model,
         max_parallel_turns=config.max_parallel_turns,
+        inject_channel_context=config.inject_channel_context,
     )
 
     bot = GrokDiscordBot(config, sessions)
     log.info(
-        "Starting grok-discord cwd=%s channel=%s answer_mode=%s",
+        "Starting grok-discord cwd=%s channels=%s auto_rename=%s "
+        "channel_context=%s answer_mode=%s",
         config.grok_cwd,
-        config.discord_channel_id,
+        sorted(config.discord_channel_ids),
+        config.auto_rename_threads,
+        config.inject_channel_context,
         config.answer_mode,
     )
+
+    # SIGTERM/SIGINT → bot.close() so ``finally`` stops the ACP broker the same
+    # way an in-process /restart does (external scripts use SIGTERM, not restart).
+    loop = asyncio.get_running_loop()
+    closing = False
+
+    def _on_signal(signame: str) -> None:
+        nonlocal closing
+        if closing:
+            return
+        closing = True
+        log.info("Received %s — closing Discord client cleanly", signame)
+        loop.create_task(bot.close(), name=f"signal-close-{signame}")
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _on_signal, sig.name)
+        except NotImplementedError:
+            # Windows / limited environments
+            pass
+
     try:
         await bot.start(config.discord_token)
     finally:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.remove_signal_handler(sig)
+            except (NotImplementedError, ValueError):
+                pass
         await broker.stop()
         await store.close()
+        log.info("Shutdown complete")
 
 
 def main() -> None:

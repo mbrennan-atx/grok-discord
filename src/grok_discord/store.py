@@ -91,6 +91,18 @@ class ThreadStore:
         )
         await self._conn().commit()
 
+    async def set_title(self, thread_id: int, title: str) -> None:
+        """Record the Discord thread title we applied (skips rename re-prompt)."""
+        await self._conn().execute(
+            """
+            UPDATE threads
+            SET title = ?, updated_at = datetime('now')
+            WHERE thread_id = ?
+            """,
+            (title, thread_id),
+        )
+        await self._conn().commit()
+
     async def delete(self, thread_id: int) -> bool:
         cur = await self._conn().execute(
             "DELETE FROM threads WHERE thread_id = ?",

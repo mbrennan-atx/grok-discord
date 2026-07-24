@@ -18,9 +18,10 @@ if [[ ! -f "$GD_ENV" ]]; then
   chmod 600 "$GD_ENV"
 fi
 
-# Pull token + channel from ccdb without printing secrets
+# Pull token + channels from ccdb without printing secrets
 token=$(grep -E '^DISCORD_BOT_TOKEN=' "$CCDB_ENV" | head -1 | cut -d= -f2-)
 channel=$(grep -E '^DISCORD_CHANNEL_ID=' "$CCDB_ENV" | head -1 | cut -d= -f2-)
+extra_channels=$(grep -E '^CCDB_CHANNEL_IDS=' "$CCDB_ENV" | head -1 | cut -d= -f2- || true)
 
 if [[ -z "$token" || "$token" == "your-bot-token-here" ]]; then
   echo "No usable DISCORD_BOT_TOKEN in $CCDB_ENV" >&2
@@ -57,11 +58,15 @@ upsert DISCORD_BOT_TOKEN "$token" "$GD_ENV"
 if [[ -n "$channel" && "$channel" != "your-channel-id-here" ]]; then
   upsert DISCORD_CHANNEL_ID "$channel" "$GD_ENV"
 fi
+if [[ -n "${extra_channels:-}" ]]; then
+  upsert DISCORD_CHANNEL_IDS "$extra_channels" "$GD_ENV"
+fi
+upsert GROK_AUTO_RENAME_THREADS "1" "$GD_ENV"
 
-echo "Wrote token/channel into $GD_ENV (mode $(stat -c %a "$GD_ENV"))"
+echo "Wrote token/channels into $GD_ENV (mode $(stat -c %a "$GD_ENV"))"
 echo
 echo "Still required in $GD_ENV before start:"
-echo "  DISCORD_ALLOW_USER_IDS=<your snowflake>"
+echo "  DISCORD_ALLOW_USER_IDS=<your snowflake>   # optional; empty = any user"
 echo
 echo "Cutover commands:"
 echo "  sudo systemctl stop ccdb.service"
