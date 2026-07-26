@@ -64,6 +64,8 @@ class Config:
     text_slash: bool
     # Inject DISCORD_THREAD_RENAME instruction on first turn of each thread
     auto_rename_threads: bool
+    # Forum posts: inject DISCORD_THREAD_TAG and apply available_tags on rename
+    auto_tag_threads: bool
     # Tag turns as Discord-origin (session rules + per-turn <channel_context>)
     inject_channel_context: bool
 
@@ -129,6 +131,9 @@ class Config:
             text_slash=_truthy(os.environ.get("GROK_TEXT_SLASH"), default=True),
             auto_rename_threads=_truthy(
                 os.environ.get("GROK_AUTO_RENAME_THREADS"), default=True
+            ),
+            auto_tag_threads=_truthy(
+                os.environ.get("GROK_AUTO_TAG_THREADS"), default=True
             ),
             inject_channel_context=_truthy(
                 os.environ.get("GROK_INJECT_CHANNEL_CONTEXT"), default=True

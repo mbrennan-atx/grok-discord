@@ -53,11 +53,12 @@ async def _amain() -> None:
 
     bot = GrokDiscordBot(config, sessions)
     log.info(
-        "Starting grok-discord cwd=%s channels=%s auto_rename=%s "
+        "Starting grok-discord cwd=%s channels=%s auto_rename=%s auto_tag=%s "
         "channel_context=%s answer_mode=%s",
         config.grok_cwd,
         sorted(config.discord_channel_ids),
         config.auto_rename_threads,
+        config.auto_tag_threads,
         config.inject_channel_context,
         config.answer_mode,
     )

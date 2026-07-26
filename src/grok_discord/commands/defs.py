@@ -112,8 +112,11 @@ def help_text(*, home_channel_ids: frozenset[int]) -> str:
     lines = [
         "**grok-discord** — Grok Build over ACP",
         f"• Chat in a thread under a home channel (`{homes}`)",
-        "• New threads start as `New chat`; first turn(s) Grok proposes a short "
-        "topic title (`DISCORD_THREAD_RENAME:`) and the gateway renames the thread",
+        "• First turn(s): Grok proposes a short topic title "
+        "(`DISCORD_THREAD_RENAME:`) — works for text-channel threads *and* "
+        "forum posts (your required post name is treated as a stub)",
+        "• Forum posts also get one category tag (`DISCORD_THREAD_TAG:`) from "
+        "the channel's available tags (Status Reports, Grogu, Code, …)",
         "",
         "**Gateway**",
         "• `/stop` — cancel in-flight turn",

@@ -14,10 +14,15 @@ CREATE TABLE IF NOT EXISTS threads (
     cwd         TEXT    NOT NULL,
     model       TEXT,
     title       TEXT,
+    tag         TEXT,
     created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
     updated_at  TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 """
+
+_MIGRATIONS = (
+    "ALTER TABLE threads ADD COLUMN tag TEXT",
+)
 
 
 @dataclass
@@ -27,6 +32,7 @@ class ThreadRecord:
     cwd: str
     model: str | None
     title: str | None
+    tag: str | None = None
 
 
 class ThreadStore:
@@ -39,7 +45,16 @@ class ThreadStore:
         self._db = await aiosqlite.connect(self._path)
         self._db.row_factory = aiosqlite.Row
         await self._db.executescript(_SCHEMA)
+        await self._migrate()
         await self._db.commit()
+
+    async def _migrate(self) -> None:
+        """Idempotent column adds for older DBs created before ``tag`` existed."""
+        assert self._db is not None
+        cur = await self._db.execute("PRAGMA table_info(threads)")
+        cols = {row[1] for row in await cur.fetchall()}
+        if "tag" not in cols:
+            await self._db.execute("ALTER TABLE threads ADD COLUMN tag TEXT")
 
     async def close(self) -> None:
         if self._db is not None:
@@ -53,7 +68,8 @@ class ThreadStore:
 
     async def get(self, thread_id: int) -> ThreadRecord | None:
         cur = await self._conn().execute(
-            "SELECT thread_id, session_id, cwd, model, title FROM threads WHERE thread_id = ?",
+            "SELECT thread_id, session_id, cwd, model, title, tag "
+            "FROM threads WHERE thread_id = ?",
             (thread_id,),
         )
         row = await cur.fetchone()
@@ -65,6 +81,7 @@ class ThreadStore:
             cwd=row["cwd"],
             model=row["model"],
             title=row["title"],
+            tag=row["tag"],
         )
 
     async def save(
@@ -75,19 +92,21 @@ class ThreadStore:
         *,
         model: str | None = None,
         title: str | None = None,
+        tag: str | None = None,
     ) -> None:
         await self._conn().execute(
             """
-            INSERT INTO threads (thread_id, session_id, cwd, model, title)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO threads (thread_id, session_id, cwd, model, title, tag)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(thread_id) DO UPDATE SET
                 session_id = excluded.session_id,
                 cwd = excluded.cwd,
                 model = COALESCE(excluded.model, threads.model),
                 title = COALESCE(excluded.title, threads.title),
+                tag = COALESCE(excluded.tag, threads.tag),
                 updated_at = datetime('now')
             """,
-            (thread_id, session_id, cwd, model, title),
+            (thread_id, session_id, cwd, model, title, tag),
         )
         await self._conn().commit()
 
@@ -100,6 +119,30 @@ class ThreadStore:
             WHERE thread_id = ?
             """,
             (title, thread_id),
+        )
+        await self._conn().commit()
+
+    async def set_tag(self, thread_id: int, tag: str) -> None:
+        """Record the forum tag we applied (skips tag re-prompt)."""
+        await self._conn().execute(
+            """
+            UPDATE threads
+            SET tag = ?, updated_at = datetime('now')
+            WHERE thread_id = ?
+            """,
+            (tag, thread_id),
+        )
+        await self._conn().commit()
+
+    async def clear_meta(self, thread_id: int) -> None:
+        """Clear title + tag so the next turn re-prompts rename/tag (e.g. /new)."""
+        await self._conn().execute(
+            """
+            UPDATE threads
+            SET title = '', tag = '', updated_at = datetime('now')
+            WHERE thread_id = ?
+            """,
+            (thread_id,),
         )
         await self._conn().commit()
 

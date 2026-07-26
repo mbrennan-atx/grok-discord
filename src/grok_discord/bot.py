@@ -36,8 +36,9 @@ from grok_discord.discord_ui.chunker import chunk_message, normalize_answer
 from grok_discord.discord_ui.status import TurnStatusView
 from grok_discord.thread_title import (
     PROVISIONAL_THREAD_NAME,
-    extract_rename_directive,
+    extract_thread_directives,
     fallback_title_from_prompt,
+    infer_tag,
     is_provisional_title,
     rename_instruction,
     sanitize_title,
@@ -60,7 +61,7 @@ class GrokDiscordBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
         self.config = config
         self.sessions = sessions
-        # thread_id → rename attempts this process (cap fallback after N misses)
+        # thread_id → meta (rename/tag) attempts this process (cap fallback after N misses)
         self._rename_attempts: dict[int, int] = {}
 
     async def setup_hook(self) -> None:
@@ -385,7 +386,7 @@ class GrokDiscordBot(commands.Bot):
             return
         if cmd in {"new", "clear"}:
             sid = await self.sessions.new_session(thread.id)
-            await self.sessions.store.set_title(thread.id, "")
+            await self.sessions.store.clear_meta(thread.id)
             self._rename_attempts.pop(thread.id, None)
             await reply(f"🔄 New session `{sid}`.")
             return
@@ -422,20 +423,75 @@ class GrokDiscordBot(commands.Bot):
 
         await reply(f"Unknown command `/{cmd}`. Try `/help`.")
 
-    async def _needs_rename_prompt(self, thread_id: int, thread_name: str = "") -> bool:
-        if not self.config.auto_rename_threads:
-            return False
-        if self._rename_attempts.get(thread_id, 0) >= 3:
-            return False
-        record = await self.sessions.store.get(thread_id)
-        # Only a non-provisional stored title means rename already succeeded.
-        if record is not None and record.title and not is_provisional_title(record.title):
-            return False
-        # Discord name still placeholder / raw first message → keep asking.
-        if is_provisional_title(thread_name or (record.title if record else "")):
-            return True
-        # No record yet, or empty title after /new
-        return record is None or not (record.title or "").strip()
+    def _forum_parent(self, thread: discord.Thread) -> discord.ForumChannel | None:
+        parent = thread.parent
+        if isinstance(parent, discord.ForumChannel):
+            return parent
+        return None
+
+    def _available_tag_names(self, thread: discord.Thread) -> list[str]:
+        forum = self._forum_parent(thread)
+        if forum is None:
+            return []
+        return [t.name for t in forum.available_tags]
+
+    def _resolve_forum_tag(
+        self, thread: discord.Thread, tag_name: str
+    ) -> discord.ForumTag | None:
+        forum = self._forum_parent(thread)
+        if forum is None or not tag_name:
+            return None
+        want = tag_name.casefold()
+        for tag in forum.available_tags:
+            if tag.name.casefold() == want:
+                return tag
+        return None
+
+    def _thread_has_applied_tag(self, thread: discord.Thread) -> bool:
+        applied = getattr(thread, "applied_tags", None) or []
+        return len(applied) > 0
+
+    async def _meta_needs(
+        self, thread: discord.Thread
+    ) -> tuple[bool, bool, bool]:
+        """Return ``(prompt?, need_title, need_tag)`` for this thread.
+
+        Forum posts always get a title pass while the Discord name is still a
+        stub/question/raw first message, and a tag pass until one applied_tag
+        is set (store or live Discord state).
+        """
+        if self._rename_attempts.get(thread.id, 0) >= 3:
+            return False, False, False
+
+        record = await self.sessions.store.get(thread.id)
+        stored_title = (record.title if record else None) or ""
+        stored_tag = (record.tag if record else None) or ""
+        discord_name = thread.name or ""
+
+        need_title = False
+        if self.config.auto_rename_threads:
+            title_done = bool(stored_title) and not is_provisional_title(stored_title)
+            if not title_done:
+                # First turns, /new, or Discord still shows a provisional name
+                if (
+                    is_provisional_title(discord_name)
+                    or is_provisional_title(stored_title)
+                    or not stored_title.strip()
+                    or record is None
+                ):
+                    need_title = True
+
+        need_tag = False
+        if (
+            self.config.auto_tag_threads
+            and self._forum_parent(thread) is not None
+            and self._available_tag_names(thread)
+        ):
+            tag_done = bool(stored_tag.strip()) or self._thread_has_applied_tag(thread)
+            if not tag_done:
+                need_tag = True
+
+        return (need_title or need_tag), need_title, need_tag
 
     async def _apply_thread_rename(
         self, thread: discord.Thread, title: str
@@ -446,7 +502,6 @@ class GrokDiscordBot(commands.Bot):
         if clean == thread.name and not is_provisional_title(thread.name):
             # Already good; still persist so we stop re-prompting
             await self.sessions.store.set_title(thread.id, clean)
-            self._rename_attempts.pop(thread.id, None)
             return clean
         try:
             await thread.edit(name=clean)
@@ -456,9 +511,37 @@ class GrokDiscordBot(commands.Bot):
             )
             return None
         await self.sessions.store.set_title(thread.id, clean)
-        self._rename_attempts.pop(thread.id, None)
         logger.info("Renamed thread %s → %r", thread.id, clean)
         return clean
+
+    async def _apply_thread_tag(
+        self, thread: discord.Thread, tag_name: str
+    ) -> str | None:
+        """Apply a single forum tag (replaces any existing applied tags)."""
+        forum_tag = self._resolve_forum_tag(thread, tag_name)
+        if forum_tag is None:
+            logger.warning(
+                "Unknown forum tag %r for thread %s (available=%s)",
+                tag_name,
+                thread.id,
+                self._available_tag_names(thread),
+            )
+            return None
+        # Already applied as the sole tag → just persist
+        applied = list(getattr(thread, "applied_tags", None) or [])
+        if len(applied) == 1 and applied[0].id == forum_tag.id:
+            await self.sessions.store.set_tag(thread.id, forum_tag.name)
+            return forum_tag.name
+        try:
+            await thread.edit(applied_tags=[forum_tag])
+        except discord.HTTPException:
+            logger.warning(
+                "Failed to tag thread %s → %r", thread.id, forum_tag.name, exc_info=True
+            )
+            return None
+        await self.sessions.store.set_tag(thread.id, forum_tag.name)
+        logger.info("Tagged thread %s → %r", thread.id, forum_tag.name)
+        return forum_tag.name
 
     async def _run_prompt(
         self,
@@ -472,7 +555,7 @@ class GrokDiscordBot(commands.Bot):
             await thread.send("⏳ Already working in this thread. `/stop` to cancel.")
             return
 
-        # Raw user text for rename fallback (before channel_context / rename wrap).
+        # Raw user text for rename/tag fallback (before channel_context / meta wrap).
         user_text_for_title = prompt if not passthrough else ""
 
         # Grok slash builtins must stay bare (`/session-info`) so the agent shell
@@ -497,11 +580,23 @@ class GrokDiscordBot(commands.Bot):
                 guild_id=int(guild_id) if guild_id else None,
             )
 
-        ask_rename = (not passthrough) and await self._needs_rename_prompt(
-            thread.id, thread.name or ""
-        )
-        if ask_rename:
-            prompt = rename_instruction(thread.name) + prompt
+        ask_meta = False
+        need_title = False
+        need_tag = False
+        available_tags: list[str] = []
+        if not passthrough:
+            ask_meta, need_title, need_tag = await self._meta_needs(thread)
+            if ask_meta:
+                available_tags = self._available_tag_names(thread) if need_tag else []
+                prompt = (
+                    rename_instruction(
+                        thread.name,
+                        available_tags=available_tags or None,
+                        need_title=need_title,
+                        need_tag=need_tag,
+                    )
+                    + prompt
+                )
 
         status_view = TurnStatusView()
         status_msg = await thread.send(status_view.render())
@@ -584,36 +679,82 @@ class GrokDiscordBot(commands.Bot):
             pass
 
         answer = normalize_answer(result.answer_text)
-        if ask_rename:
+        if ask_meta:
+            new_title: str | None = None
+            new_tag: str | None = None
             if answer:
-                answer, new_title = extract_rename_directive(answer)
+                answer, new_title, new_tag = extract_thread_directives(
+                    answer, available_tags=available_tags or None
+                )
+
+            applied_title: str | None = None
+            applied_tag: str | None = None
+
+            if need_title and new_title:
+                applied_title = await self._apply_thread_rename(thread, new_title)
+
+            if need_tag:
+                tag_candidate = new_tag
+                if not tag_candidate:
+                    # Prefer model title + user text for keyword fallback
+                    tag_candidate = infer_tag(
+                        f"{new_title or ''} {user_text_for_title}",
+                        available_tags,
+                    )
+                if tag_candidate:
+                    applied_tag = await self._apply_thread_tag(thread, tag_candidate)
+
+            # Missed title and/or tag → count attempt; fallback after 3
+            def _title_success(name: str | None) -> bool:
+                return bool(name) and not is_provisional_title(name)
+
+            title_ok = (not need_title) or _title_success(applied_title)
+            tag_ok = (not need_tag) or bool(applied_tag)
+            if title_ok and tag_ok:
+                self._rename_attempts.pop(thread.id, None)
             else:
-                new_title = None
-            applied: str | None = None
-            if new_title:
-                applied = await self._apply_thread_rename(thread, new_title)
-            if not applied:
                 attempts = self._rename_attempts.get(thread.id, 0) + 1
                 self._rename_attempts[thread.id] = attempts
-                # After a few misses, fall back to a short title from the user text
-                # so we don't loop forever and still leave a usable thread name.
                 if attempts >= 3:
-                    fallback = fallback_title_from_prompt(user_text_for_title)
-                    if not fallback or is_provisional_title(fallback):
-                        fallback = sanitize_title(
-                            (thread.name or "chat")[:60]
-                        ) or "chat"
-                    applied = await self._apply_thread_rename(thread, fallback)
-                    if applied:
-                        logger.info(
-                            "Thread %s rename fallback after %s attempts → %r",
-                            thread.id,
-                            attempts,
-                            applied,
+                    if need_title and not _title_success(applied_title):
+                        fallback = fallback_title_from_prompt(user_text_for_title)
+                        if not fallback or is_provisional_title(fallback):
+                            # Force a non-provisional stub so we stop re-prompting
+                            fallback = "Untitled topic"
+                        applied_title = await self._apply_thread_rename(
+                            thread, fallback
                         )
-                # else: leave title empty / provisional so the next turn retries
-            if applied:
-                meta = f"{meta} · renamed → {applied}"
+                        if applied_title:
+                            logger.info(
+                                "Thread %s rename fallback after %s attempts → %r",
+                                thread.id,
+                                attempts,
+                                applied_title,
+                            )
+                    if need_tag and not applied_tag and available_tags:
+                        fb_tag = infer_tag(user_text_for_title, available_tags)
+                        if not fb_tag:
+                            # Last resort: Quick ask if present, else first tag
+                            lower = {t.lower(): t for t in available_tags}
+                            fb_tag = lower.get("quick ask") or available_tags[0]
+                        applied_tag = await self._apply_thread_tag(thread, fb_tag)
+                        if applied_tag:
+                            logger.info(
+                                "Thread %s tag fallback after %s attempts → %r",
+                                thread.id,
+                                attempts,
+                                applied_tag,
+                            )
+                    # After forced fallbacks, stop re-prompting this process
+                    self._rename_attempts[thread.id] = 3
+
+            bits: list[str] = []
+            if applied_title:
+                bits.append(f"renamed → {applied_title}")
+            if applied_tag:
+                bits.append(f"tag → {applied_tag}")
+            if bits:
+                meta = f"{meta} · " + " · ".join(bits)
                 try:
                     await status_msg.edit(content=meta[:1900])
                 except discord.HTTPException:
@@ -649,8 +790,9 @@ class GrokDiscordBot(commands.Bot):
             return
         await interaction.response.defer()
         sid = await self.sessions.new_session(thread.id)
-        # Allow rename prompt again on the next user message after /new
-        await self.sessions.store.set_title(thread.id, "")
+        # Allow rename/tag prompt again on the next user message after /new
+        await self.sessions.store.clear_meta(thread.id)
+        self._rename_attempts.pop(thread.id, None)
         await interaction.followup.send(f"🔄 New session `{sid}`.")
 
     async def _slash_status(self, interaction: discord.Interaction) -> None:

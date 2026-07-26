@@ -65,7 +65,8 @@ Canonical list: **[`.env.example`](.env.example)**. Copy to `.env` (gitignored, 
 | `GROK_CWD` | no | Default agent cwd (default: process cwd) |
 | `GROK_ALWAYS_APPROVE` | no | Default on — tools run without prompts |
 | `GROK_ANSWER_MODE` | no | `finalize` (default) or `live` |
-| `GROK_AUTO_RENAME_THREADS` | no | Default on |
+| `GROK_AUTO_RENAME_THREADS` | no | Default on — renames text threads *and* forum posts |
+| `GROK_AUTO_TAG_THREADS` | no | Default on — applies one forum tag from available_tags |
 | `GROK_INJECT_CHANNEL_CONTEXT` | no | Default on |
 | `GROK_DISCORD_ATTACHMENTS_DIR` | no | Default: sibling `attachments/` next to `GROK_DISCORD_DB` (e.g. `./data/attachments`) |
 | `GROK_DISCORD_ATTACHMENT_MAX_MB` | no | Per-attachment size cap in MB; default `10`. Larger files are skipped, not downloaded |
@@ -159,15 +160,40 @@ DISCORD_CHANNEL_ID=123456789012345678
 # DISCORD_CHANNEL_IDS=987654321098765432
 ```
 
-## Thread auto-rename
+## Thread auto-rename + forum tags
 
-New text-channel threads are created as **`New chat`**. Until a real topic is stored, each turn injects an instruction telling Grok to emit:
+**Text channels:** new threads are created as **`New chat`**.
+
+**Forum channels:** Discord requires a post title when you create the post — treat whatever you type as a stub. The gateway renames it to a real topic summary on the first turn(s).
+
+Until a real topic is stored, each turn injects an instruction telling Grok to emit:
 
 ```text
 DISCORD_THREAD_RENAME: <short logical title>
 ```
 
-The gateway renames the thread, strips that line from the visible answer, then marks the thread renamed. Fallback: short title from the user message. `/new` clears the stored title. Disable with `GROK_AUTO_RENAME_THREADS=0`.
+On **forum** parents, it also asks for a category tag (must match an `available_tags` name on the channel):
+
+```text
+DISCORD_THREAD_TAG: <tag name>
+```
+
+The gateway renames/tags the thread, strips those lines from the visible answer, and records both in SQLite so it stops re-prompting. If the model omits a tag, a keyword heuristic picks one (default **Quick ask**). After three misses, fallbacks force a title + tag so the loop ends.
+
+`/new` clears stored title + tag (rename/tag re-prompt on the next message). Disable with `GROK_AUTO_RENAME_THREADS=0` / `GROK_AUTO_TAG_THREADS=0`.
+
+### Suggested `#main` tag catalog
+
+| Tag | Use for |
+|-----|---------|
+| Status Reports | Weekly status collect/generate/publish |
+| Grogu | AI tooling standards, skills, Grogu program |
+| Code | MRs, builds, bugs, implementation |
+| Harness | Grok/Discord/MCP/cron/agent infra |
+| 1:1 | Direct reports, agendas, people |
+| Meetings | Zoom transcripts, meeting writeups |
+| Vault | Obsidian notes, session logs, PARA |
+| Quick ask | One-off questions that don't fit above |
 
 ## Channel awareness (Discord vs CLI)
 
