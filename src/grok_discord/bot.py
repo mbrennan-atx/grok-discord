@@ -676,10 +676,18 @@ class GrokDiscordBot(commands.Bot):
             )
         except Exception as exc:
             logger.exception("Turn failed in thread %s", thread.id)
+            # Restart mid-turn closes the HTTP session — don't cascade that into
+            # another unhandled error in the exception path.
             try:
-                await status_msg.edit(content=f"❌ {exc}")
-            except discord.HTTPException:
-                await thread.send(f"❌ {exc}")
+                await status_msg.edit(content=f"❌ {exc}"[:1900])
+            except Exception:
+                try:
+                    await thread.send(f"❌ {exc}"[:1900])
+                except Exception:
+                    logger.debug(
+                        "could not report turn failure to Discord (session closed?)",
+                        exc_info=True,
+                    )
             return
 
         meta = f"✅ Done · {result.stop_reason}"
