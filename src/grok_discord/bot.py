@@ -33,6 +33,7 @@ from grok_discord.commands.pending_restart import (
 )
 from grok_discord.commands.restart import restart_gateway
 from grok_discord.discord_ui.chunker import chunk_message, normalize_answer
+from grok_discord.discord_ui.progress import TurnProgressBuffer
 from grok_discord.discord_ui.status import TurnStatusView
 from grok_discord.thread_title import (
     PROVISIONAL_THREAD_NAME,
@@ -599,6 +600,7 @@ class GrokDiscordBot(commands.Bot):
                 )
 
         status_view = TurnStatusView()
+        progress = TurnProgressBuffer()
         status_msg = await thread.send(status_view.render())
         last_edit = 0.0
         last_body = status_view.render()
@@ -626,6 +628,7 @@ class GrokDiscordBot(commands.Bot):
 
         async def on_update(update: SessionUpdate) -> None:
             if update.kind == "tool_call":
+                progress.on_tool()
                 status_view.on_tool_call(
                     tool_call_id=update.tool_call_id,
                     title=update.tool_title,
@@ -633,12 +636,26 @@ class GrokDiscordBot(commands.Bot):
                     status=update.tool_status,
                 )
             elif update.kind == "tool_call_update":
+                # tool_call_update also counts as tool activity so pre-tool
+                # narrations don't get stuck in the "current" buffer forever
+                # if the agent only emitted update events (rare).
+                if update.tool_status and update.tool_status.lower() in {
+                    "in_progress",
+                    "pending",
+                    "running",
+                }:
+                    progress.on_tool()
                 status_view.on_tool_update(
                     tool_call_id=update.tool_call_id,
                     title=update.tool_title,
                     kind=update.tool_kind,
                     status=update.tool_status,
                 )
+            elif update.kind == "agent_message_chunk" and update.text:
+                progress.on_agent_text(update.text, message_id=update.message_id)
+                status_view.set_progress(progress.latest_progress())
+                await _edit_status(status_view.render())
+                return
             elif update.kind == "heartbeat":
                 elapsed = int(asyncio.get_running_loop().time() - started)
                 await _edit_status(
@@ -647,7 +664,7 @@ class GrokDiscordBot(commands.Bot):
                 )
                 return
             else:
-                # thoughts / message chunks — don't thrash the status line
+                # thoughts / other — don't thrash the status line
                 return
 
             await _edit_status(status_view.render())
@@ -678,7 +695,10 @@ class GrokDiscordBot(commands.Bot):
         except discord.HTTPException:
             pass
 
-        answer = normalize_answer(result.answer_text)
+        # Prefer progress-aware formatting (quoted intermediate + clean final).
+        # Fall back to broker answer_text if the buffer somehow stayed empty.
+        assembled = progress.format_answer()
+        answer = normalize_answer(assembled or result.answer_text)
         if ask_meta:
             new_title: str | None = None
             new_tag: str | None = None

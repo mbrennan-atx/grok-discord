@@ -13,6 +13,8 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from grok_discord.discord_ui.progress import join_text_chunks
+
 from .types import AcpCapabilities, SessionUpdate, StopReason, TurnResult
 
 logger = logging.getLogger(__name__)
@@ -436,10 +438,12 @@ class AcpBroker:
             if isinstance(result, dict):
                 stop = _normalize_stop(result.get("stopReason"))
 
+            # Prefer smart join so discrete progress sentences aren't glued
+            # when a consumer uses answer_text directly (bot formats further).
             return TurnResult(
                 session_id=session_id,
                 stop_reason=stop,
-                answer_text="".join(answer_parts),
+                answer_text=join_text_chunks(answer_parts),
                 thought_text="".join(thought_parts),
                 tool_titles=tool_titles,
                 usage_used=usage_used,

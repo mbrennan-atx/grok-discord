@@ -23,7 +23,7 @@ Implications:
 - Each Discord **thread** is one Grok session. History is this thread only.
 - Your final answer is posted as Discord messages (chunked). Prefer scannable
   markdown; avoid huge single blocks and TUI-only formatting.
-- Tool/status updates may stream live; the user sees them as status edits.
+- Tool/status updates stream live as a status message (icon + optional blockquoted intermediate narration).
 - Do not assume interactive terminal UX (no keybinds, no full-screen TUI).
 - Gateway slash commands (`/stop`, `/new`, `/status`, `/restart`, `/mcps`,
   `/help`, and Grok passthroughs like `/session-info`, `/context`, `/compact`,

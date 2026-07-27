@@ -118,6 +118,8 @@ class TurnStatusView:
     label: str = "Working…"
     tool_count: int = 0
     failed: int = 0
+    # Latest intermediate narration (shown as a blockquote under the icon line)
+    progress_snippet: str = ""
     # toolCallId → category (active / last known)
     _active: dict[str, str] = field(default_factory=dict)
     # recent categories for a small trail (unique, ordered)
@@ -182,6 +184,14 @@ class TurnStatusView:
                 self._push_trail(cat)
                 self._set_from_category(cat)
 
+    def set_progress(self, text: str | None) -> None:
+        """Update the live intermediate narration under the status line."""
+        if not text:
+            return
+        # Collapse whitespace for the compact status quote
+        flat = " ".join(text.split())
+        self.progress_snippet = flat
+
     def _push_trail(self, cat: str) -> None:
         if cat in {"idle", "failed"}:
             return
@@ -197,7 +207,7 @@ class TurnStatusView:
         self.label = label
 
     def render(self, *, elapsed_s: int | None = None, heartbeat: bool = False) -> str:
-        """Single Discord-safe status line."""
+        """Status line plus optional blockquoted intermediate narration."""
         trail = ""
         # Show a compact icon trail when multiple categories were used
         icons = [_CATALOG[c][0] for c in self._trail if c in _CATALOG]
@@ -210,5 +220,18 @@ class TurnStatusView:
                 trail = " ".join(prior) + " · "
 
         if heartbeat and elapsed_s is not None:
-            return f"{trail}{self.icon} Still working… ({elapsed_s}s)"[:1900]
-        return f"{trail}{self.icon} {self.label}"[:1900]
+            head = f"{trail}{self.icon} Still working… ({elapsed_s}s)"
+        else:
+            head = f"{trail}{self.icon} {self.label}"
+
+        if not self.progress_snippet:
+            return head[:1900]
+
+        # Budget: leave room for head + blank line + "> "
+        budget = 1900 - len(head) - 4
+        if budget < 40:
+            return head[:1900]
+        snippet = self.progress_snippet
+        if len(snippet) > budget:
+            snippet = snippet[: budget - 1].rstrip() + "…"
+        return f"{head}\n> {snippet}"[:1900]
