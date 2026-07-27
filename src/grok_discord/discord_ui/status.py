@@ -118,8 +118,8 @@ class TurnStatusView:
     label: str = "Working…"
     tool_count: int = 0
     failed: int = 0
-    # Latest intermediate narration (shown as a blockquote under the icon line)
-    progress_snippet: str = ""
+    # Sequential intermediate narrations (blockquoted under the icon line)
+    progress_lines: list[str] = field(default_factory=list)
     # toolCallId → category (active / last known)
     _active: dict[str, str] = field(default_factory=dict)
     # recent categories for a small trail (unique, ordered)
@@ -185,12 +185,22 @@ class TurnStatusView:
                 self._set_from_category(cat)
 
     def set_progress(self, text: str | None) -> None:
-        """Update the live intermediate narration under the status line."""
+        """Replace the trail with a single line (compat / simple callers)."""
         if not text:
             return
-        # Collapse whitespace for the compact status quote
-        flat = " ".join(text.split())
-        self.progress_snippet = flat
+        self.set_progress_lines([text])
+
+    def set_progress_lines(self, lines: list[str] | None) -> None:
+        """Set the full sequential intermediate trail for the status quote block."""
+        if not lines:
+            return
+        cleaned: list[str] = []
+        for line in lines:
+            flat = " ".join((line or "").split())
+            if flat:
+                cleaned.append(flat)
+        if cleaned:
+            self.progress_lines = cleaned
 
     def _push_trail(self, cat: str) -> None:
         if cat in {"idle", "failed"}:
@@ -224,14 +234,48 @@ class TurnStatusView:
         else:
             head = f"{trail}{self.icon} {self.label}"
 
-        if not self.progress_snippet:
+        if not self.progress_lines:
             return head[:1900]
 
-        # Budget: leave room for head + blank line + "> "
-        budget = 1900 - len(head) - 4
+        # Budget for the quoted trail under the icon line. Prefer keeping the
+        # *newest* lines when we have to drop older ones (Discord 2000 cap).
+        budget = 1900 - len(head) - 1  # newline before quotes
         if budget < 40:
             return head[:1900]
-        snippet = self.progress_snippet
-        if len(snippet) > budget:
-            snippet = snippet[: budget - 1].rstrip() + "…"
-        return f"{head}\n> {snippet}"[:1900]
+
+        quoted = self._format_progress_quotes(budget)
+        if not quoted:
+            return head[:1900]
+        return f"{head}\n{quoted}"[:1900]
+
+    def _format_progress_quotes(self, budget: int) -> str:
+        """Blockquote each progress line; drop oldest if over budget."""
+        lines = list(self.progress_lines)
+        if not lines:
+            return ""
+
+        def pack(items: list[str], *, omit_prefix: bool = False) -> str:
+            body = "\n".join(f"> {x}" for x in items)
+            if omit_prefix:
+                return f"> …\n{body}"
+            return body
+
+        packed = pack(lines)
+        if len(packed) <= budget:
+            return packed
+
+        # Drop oldest lines until it fits (keep a "…" marker if we drop any)
+        kept = list(lines)
+        while kept:
+            candidate = pack(kept, omit_prefix=len(kept) < len(lines))
+            if len(candidate) <= budget:
+                return candidate
+            kept.pop(0)
+
+        # Single oversized line: hard-truncate the newest
+        newest = lines[-1]
+        prefix = "> …\n> " if len(lines) > 1 else "> "
+        room = budget - len(prefix) - 1
+        if room < 8:
+            return ""
+        return f"{prefix}{newest[:room].rstrip()}…"

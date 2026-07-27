@@ -145,12 +145,25 @@ class TurnProgressBuffer:
                 self.intermediate.append(p)
 
     def latest_progress(self) -> str:
-        """Best live status snippet: in-flight text, else last intermediate."""
+        """Last progress beat only (compat). Prefer ``progress_lines``."""
+        lines = self.progress_lines()
+        return lines[-1] if lines else ""
+
+    def progress_lines(self) -> list[str]:
+        """Full sequential intermediate trail for live status / review.
+
+        Flushed intermediate paragraphs first, then any in-flight text still in
+        the current buffer (so the quote block grows rather than replacing).
+        """
+        lines = list(self.intermediate)
         if self._current_parts:
-            return join_text_chunks(self._current_parts).strip()
-        if self.intermediate:
-            return self.intermediate[-1]
-        return ""
+            current = join_text_chunks(self._current_parts).strip()
+            if current:
+                for para in re.split(r"\n\s*\n", current):
+                    p = para.strip()
+                    if p:
+                        lines.append(p)
+        return lines
 
     def finalize(self) -> tuple[list[str], str]:
         """Return ``(intermediate_paragraphs, final_answer)``."""

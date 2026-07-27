@@ -74,10 +74,41 @@ def test_status_render_includes_blockquote_progress() -> None:
     assert "\n> I'll start with vault session setup" in body
 
 
-def test_status_progress_truncates() -> None:
+def test_status_progress_accumulates_sequentially() -> None:
+    buf = TurnProgressBuffer()
+    buf.on_agent_text("I'll start with vault session setup.")
+    buf.on_tool()
+    buf.on_agent_text("AWS is on BAR-Admin.")
+    buf.on_tool()
+    buf.on_agent_text("Clear climb into mid-2026.")
+
+    v = TurnStatusView()
+    v.on_tool_call(tool_call_id="1", title="read_file", kind=None)
+    v.set_progress_lines(buf.progress_lines())
+    body = v.render()
+    assert "> I'll start with vault session setup." in body
+    assert "> AWS is on BAR-Admin." in body
+    assert "> Clear climb into mid-2026." in body
+    # order preserved
+    assert body.index("I'll start") < body.index("AWS is on") < body.index("Clear climb")
+
+
+def test_status_progress_truncates_keeps_newest() -> None:
+    v = TurnStatusView()
+    # Many lines — oldest should drop first, newest kept
+    lines = [f"Step {i}: " + ("x" * 80) for i in range(40)]
+    v.set_progress_lines(lines)
+    body = v.render()
+    assert len(body) <= 1900
+    assert body.startswith("⏳")
+    assert "Step 39:" in body
+    assert "> …" in body  # marker that older lines were omitted
+
+
+def test_status_progress_truncates_single_long_line() -> None:
     v = TurnStatusView()
     v.set_progress("x" * 5000)
     body = v.render()
     assert len(body) <= 1900
     assert body.startswith("⏳")
-    assert body.endswith("…") or "…" in body
+    assert "…" in body

@@ -626,9 +626,14 @@ class GrokDiscordBot(commands.Bot):
             except discord.HTTPException:
                 logger.debug("status edit failed", exc_info=True)
 
+        def _sync_progress_status() -> None:
+            """Push the full sequential intermediate trail into the status view."""
+            status_view.set_progress_lines(progress.progress_lines())
+
         async def on_update(update: SessionUpdate) -> None:
             if update.kind == "tool_call":
                 progress.on_tool()
+                _sync_progress_status()
                 status_view.on_tool_call(
                     tool_call_id=update.tool_call_id,
                     title=update.tool_title,
@@ -645,6 +650,7 @@ class GrokDiscordBot(commands.Bot):
                     "running",
                 }:
                     progress.on_tool()
+                    _sync_progress_status()
                 status_view.on_tool_update(
                     tool_call_id=update.tool_call_id,
                     title=update.tool_title,
@@ -653,7 +659,7 @@ class GrokDiscordBot(commands.Bot):
                 )
             elif update.kind == "agent_message_chunk" and update.text:
                 progress.on_agent_text(update.text, message_id=update.message_id)
-                status_view.set_progress(progress.latest_progress())
+                _sync_progress_status()
                 await _edit_status(status_view.render())
                 return
             elif update.kind == "heartbeat":
