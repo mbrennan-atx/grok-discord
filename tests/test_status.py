@@ -1,8 +1,10 @@
 from grok_discord.discord_ui.status import (
     TurnStatusView,
     categorize_tool,
+    format_model_stamp,
     icon_for,
     label_for,
+    pretty_model_name,
 )
 
 
@@ -69,3 +71,31 @@ def test_trail_shows_prior_categories():
     assert "📖" in body
     assert "✏️" in body
     assert "·" in body
+
+
+def test_pretty_model_name():
+    assert pretty_model_name("grok-4.5") == "Grok 4.5"
+    assert pretty_model_name("hub-claude-4.5-sonnet") == "Claude 4.5 Sonnet"
+    assert pretty_model_name("hub-kimi-k2.6") == "Kimi K2.6"
+    assert pretty_model_name(None) == "default"
+    assert pretty_model_name("") == "default"
+
+
+def test_format_model_stamp():
+    assert format_model_stamp("grok-4.5") == "> *Model: Grok 4.5*"
+    assert format_model_stamp(None, label="Grok 4.5") == "> *Model: Grok 4.5*"
+
+
+def test_view_model_stamp_at_top():
+    v = TurnStatusView(model_label="Grok 4.5")
+    body = v.render()
+    assert body.startswith("> *Model: Grok 4.5*")
+    assert "⏳ Working…" in body
+
+    v.on_tool_call(tool_call_id="1", title="read_file", kind=None)
+    v.set_progress("Reading vault files.")
+    body = v.render()
+    lines = body.splitlines()
+    assert lines[0] == "> *Model: Grok 4.5*"
+    assert "📖" in lines[1]
+    assert lines[2] == "> Reading vault files."

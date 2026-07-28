@@ -2,11 +2,53 @@
 
 Replaces the noisy ``• search_replace → in_progress → completed`` list with a
 single-line message whose emoji tracks the current tool category.
+
+Also formats the durable model stamp shown at the top of live status and the
+final answer (``> *Model: Grok 4.5*``).
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
+
+# ── Model stamp (live status + permanent final answer) ─────────────
+
+_VERSION_RE = re.compile(r"^\d+(\.\d+)*$")
+# e.g. k2.6, gpt5 — letter prefix + digits/dots
+_TOKEN_VER_RE = re.compile(r"^[A-Za-z]+\d+(\.\d+)*$")
+
+
+def pretty_model_name(model_id: str | None) -> str:
+    """Human label for a Grok CLI model id.
+
+    ``grok-4.5`` → ``Grok 4.5``;
+    ``hub-claude-4.5-sonnet`` → ``Claude 4.5 Sonnet``.
+    """
+    raw = (model_id or "").strip()
+    if not raw:
+        return "default"
+    s = raw[4:] if raw.lower().startswith("hub-") else raw
+    parts: list[str] = []
+    for w in re.split(r"[-_\s]+", s):
+        if not w:
+            continue
+        if _VERSION_RE.fullmatch(w):
+            parts.append(w)
+        elif _TOKEN_VER_RE.fullmatch(w):
+            parts.append(w[0].upper() + w[1:])
+        elif w.isupper() or any(c.isupper() for c in w[1:]):
+            parts.append(w)  # already mixed/upper (e.g. GPT)
+        else:
+            parts.append(w.capitalize())
+    return " ".join(parts) if parts else raw
+
+
+def format_model_stamp(model_id: str | None, *, label: str | None = None) -> str:
+    """Discord blockquote line: ``> *Model: Grok 4.5*``."""
+    name = label if label is not None else pretty_model_name(model_id)
+    return f"> *Model: {name}*"
+
 
 # ── Icon + short verb per category ─────────────────────────────────
 
@@ -118,6 +160,8 @@ class TurnStatusView:
     label: str = "Working…"
     tool_count: int = 0
     failed: int = 0
+    # Pretty model name for the durable stamp line (``> *Model: …*``)
+    model_label: str | None = None
     # Sequential intermediate narrations (blockquoted under the icon line)
     progress_lines: list[str] = field(default_factory=list)
     # toolCallId → category (active / last known)
@@ -217,7 +261,11 @@ class TurnStatusView:
         self.label = label
 
     def render(self, *, elapsed_s: int | None = None, heartbeat: bool = False) -> str:
-        """Status line plus optional blockquoted intermediate narration."""
+        """Model stamp (optional), status line, blockquoted intermediate trail."""
+        stamp = ""
+        if self.model_label:
+            stamp = format_model_stamp(None, label=self.model_label)
+
         trail = ""
         # Show a compact icon trail when multiple categories were used
         icons = [_CATALOG[c][0] for c in self._trail if c in _CATALOG]
@@ -233,6 +281,10 @@ class TurnStatusView:
             head = f"{trail}{self.icon} Still working… ({elapsed_s}s)"
         else:
             head = f"{trail}{self.icon} {self.label}"
+
+        # Stamp sits above the icon line for the whole turn (live + edits).
+        if stamp:
+            head = f"{stamp}\n{head}"
 
         if not self.progress_lines:
             return head[:1900]

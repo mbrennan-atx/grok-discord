@@ -34,7 +34,11 @@ from grok_discord.commands.pending_restart import (
 from grok_discord.commands.restart import restart_gateway
 from grok_discord.discord_ui.chunker import chunk_message, normalize_answer
 from grok_discord.discord_ui.progress import TurnProgressBuffer
-from grok_discord.discord_ui.status import TurnStatusView
+from grok_discord.discord_ui.status import (
+    TurnStatusView,
+    format_model_stamp,
+    pretty_model_name,
+)
 from grok_discord.thread_title import (
     PROVISIONAL_THREAD_NAME,
     extract_thread_directives,
@@ -599,12 +603,25 @@ class GrokDiscordBot(commands.Bot):
                     + prompt
                 )
 
-        status_view = TurnStatusView()
+        model_id = await self._model_for_thread(thread.id)
+        model_label = pretty_model_name(model_id)
+        model_stamp = format_model_stamp(model_id, label=model_label)
+
+        status_view = TurnStatusView(model_label=model_label)
         progress = TurnProgressBuffer()
         status_msg = await thread.send(status_view.render())
         last_edit = 0.0
         last_body = status_view.render()
         started = asyncio.get_running_loop().time()
+
+        def _with_model_stamp(body: str) -> str:
+            """Ensure the durable model stamp stays on terminal status lines."""
+            text = (body or "").strip()
+            if not text:
+                return model_stamp
+            if text.startswith(model_stamp):
+                return text
+            return f"{model_stamp}\n{text}"
 
         async def _edit_status(body: str, *, force: bool = False) -> None:
             nonlocal last_edit, last_body
@@ -612,12 +629,14 @@ class GrokDiscordBot(commands.Bot):
                 return
             now = asyncio.get_running_loop().time()
             # Discord: ~5 edits / 5s; stay well under that
-            if (
-                not force
-                and now - last_edit < 1.2
-                and not body.startswith("✅")
-                and not body.startswith("❌")
-            ):
+            # Terminal markers may sit under the model stamp line.
+            is_terminal = (
+                body.startswith("✅")
+                or body.startswith("❌")
+                or "\n✅" in body
+                or "\n❌" in body
+            )
+            if not force and now - last_edit < 1.2 and not is_terminal:
                 return
             try:
                 await status_msg.edit(content=body[:1900])
@@ -684,11 +703,12 @@ class GrokDiscordBot(commands.Bot):
             logger.exception("Turn failed in thread %s", thread.id)
             # Restart mid-turn closes the HTTP session — don't cascade that into
             # another unhandled error in the exception path.
+            fail_body = _with_model_stamp(f"❌ {exc}")[:1900]
             try:
-                await status_msg.edit(content=f"❌ {exc}"[:1900])
+                await status_msg.edit(content=fail_body)
             except Exception:
                 try:
-                    await thread.send(f"❌ {exc}"[:1900])
+                    await thread.send(fail_body)
                 except Exception:
                     logger.debug(
                         "could not report turn failure to Discord (session closed?)",
@@ -705,14 +725,17 @@ class GrokDiscordBot(commands.Bot):
         if result.usage_used is not None and result.usage_size:
             meta += f" · ctx {result.usage_used}/{result.usage_size}"
         try:
-            await status_msg.edit(content=meta[:1900])
+            await status_msg.edit(content=_with_model_stamp(meta)[:1900])
         except discord.HTTPException:
             pass
 
         # Prefer progress-aware formatting (quoted intermediate + clean final).
         # Fall back to broker answer_text if the buffer somehow stayed empty.
-        assembled = progress.format_answer()
+        assembled = progress.format_answer(model_label=model_label)
         answer = normalize_answer(assembled or result.answer_text)
+        # If we fell back to raw answer_text, still stamp the model.
+        if answer and model_label and not answer.lstrip().startswith("> *Model:"):
+            answer = f"{model_stamp}\n\n{answer}"
         if ask_meta:
             new_title: str | None = None
             new_tag: str | None = None
@@ -790,14 +813,17 @@ class GrokDiscordBot(commands.Bot):
             if bits:
                 meta = f"{meta} · " + " · ".join(bits)
                 try:
-                    await status_msg.edit(content=meta[:1900])
+                    await status_msg.edit(content=_with_model_stamp(meta)[:1900])
                 except discord.HTTPException:
                     pass
 
         if not answer:
-            await thread.send(
-                "_Cancelled._" if result.stop_reason == "cancelled" else "_No text response._"
+            empty = (
+                "_Cancelled._"
+                if result.stop_reason == "cancelled"
+                else "_No text response._"
             )
+            await thread.send(_with_model_stamp(empty)[:1900])
             return
 
         for chunk in chunk_message(answer):
@@ -988,6 +1014,32 @@ class GrokDiscordBot(commands.Bot):
                 f"```\n{raw or '(empty)'}\n```"
             )
         return format_catalog(catalog, query=query)
+
+    async def _model_for_thread(self, thread_id: int) -> str:
+        """Resolve the model id that will answer this turn.
+
+        Prefer the thread store (post ``/model`` switch), then ``GROK_MODEL``,
+        then the CLI catalog default, then a hard-coded last resort.
+        """
+        try:
+            st = await self.sessions.status(thread_id)
+            mid = st.get("model")
+            if mid:
+                return str(mid)
+        except Exception:
+            logger.debug("status lookup for model stamp failed", exc_info=True)
+
+        if self.config.grok_model:
+            return self.config.grok_model
+
+        try:
+            catalog = await fetch_catalog(self.config.grok_command)
+            if catalog.default_id:
+                return catalog.default_id
+        except Exception:
+            logger.debug("catalog lookup for model stamp failed", exc_info=True)
+
+        return "grok-4.5"
 
     async def _slash_passthrough(
         self,

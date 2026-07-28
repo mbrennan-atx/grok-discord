@@ -64,11 +64,13 @@ def format_progress_answer(
     *,
     intermediate: list[str],
     final: str,
+    model_label: str | None = None,
 ) -> str:
     """Build the user-visible Discord body for one turn.
 
-    Intermediate narrations become line-by-line blockquotes under a small
-    ``-#`` label. The final answer is left as normal markdown.
+    Optional model stamp at the top (permanent). Intermediate narrations become
+    line-by-line blockquotes under a small ``-#`` label. The final answer is
+    left as normal markdown.
     """
     final = (final or "").strip()
     inter = [p.strip() for p in intermediate if p and p.strip()]
@@ -76,23 +78,25 @@ def format_progress_answer(
     if not inter and not final:
         return ""
 
+    stamp = f"> *Model: {model_label}*\n\n" if model_label else ""
+
     if not inter:
-        return final
+        return f"{stamp}{final}"
 
     # If there is no separate final body, the last intermediate *is* the answer
     # when it looks structured; otherwise quote everything lightly.
     if not final:
         if len(inter) == 1 and not _looks_like_progress_paragraph(inter[0]):
-            return inter[0]
+            return f"{stamp}{inter[0]}"
         # All progress, no formal answer — still show as quotes so it's clear
         # these were in-flight notes (unless a single long structured blob).
         if len(inter) == 1 and len(inter[0]) > 400:
-            return inter[0]
+            return f"{stamp}{inter[0]}"
         quoted = _quote_lines(inter)
-        return f"-# intermediate\n{quoted}"
+        return f"{stamp}-# intermediate\n{quoted}"
 
     quoted = _quote_lines(inter)
-    return f"-# intermediate\n{quoted}\n\n{final}"
+    return f"{stamp}-# intermediate\n{quoted}\n\n{final}"
 
 
 def _quote_lines(paragraphs: list[str]) -> str:
@@ -177,6 +181,8 @@ class TurnProgressBuffer:
         # Tools ran: leftover current buffer is the final answer.
         return list(self.intermediate), final
 
-    def format_answer(self) -> str:
+    def format_answer(self, *, model_label: str | None = None) -> str:
         inter, final = self.finalize()
-        return format_progress_answer(intermediate=inter, final=final)
+        return format_progress_answer(
+            intermediate=inter, final=final, model_label=model_label
+        )

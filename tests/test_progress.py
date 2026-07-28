@@ -64,12 +64,33 @@ def test_format_progress_answer_empty() -> None:
     assert format_progress_answer(intermediate=[], final="") == ""
 
 
+def test_format_progress_answer_model_stamp_permanent() -> None:
+    body = format_progress_answer(
+        intermediate=["Reading files."],
+        final="## Done\n\nAll good.",
+        model_label="Grok 4.5",
+    )
+    assert body.startswith("> *Model: Grok 4.5*\n\n")
+    assert "-# intermediate" in body
+    assert "> Reading files." in body
+    assert "## Done" in body
+
+
+def test_buffer_format_answer_model_stamp() -> None:
+    buf = TurnProgressBuffer()
+    buf.on_agent_text("Just a normal reply.")
+    body = buf.format_answer(model_label="Claude 4.5 Sonnet")
+    assert body.startswith("> *Model: Claude 4.5 Sonnet*\n\n")
+    assert "Just a normal reply." in body
+
+
 def test_status_render_includes_blockquote_progress() -> None:
     v = TurnStatusView()
     v.on_tool_call(tool_call_id="1", title="read_file", kind=None)
     v.set_progress("I'll start with vault session setup and AWS access checks.")
     body = v.render()
     assert "📖" in body
+    # First content line is the icon line when no model stamp is set
     assert body.split("\n", 1)[0].startswith("📖")
     assert "\n> I'll start with vault session setup" in body
 
@@ -100,7 +121,7 @@ def test_status_progress_truncates_keeps_newest() -> None:
     v.set_progress_lines(lines)
     body = v.render()
     assert len(body) <= 1900
-    assert body.startswith("⏳")
+    assert "⏳" in body.split("\n", 1)[0]
     assert "Step 39:" in body
     assert "> …" in body  # marker that older lines were omitted
 
@@ -110,5 +131,15 @@ def test_status_progress_truncates_single_long_line() -> None:
     v.set_progress("x" * 5000)
     body = v.render()
     assert len(body) <= 1900
-    assert body.startswith("⏳")
+    assert "⏳" in body.split("\n", 1)[0]
     assert "…" in body
+
+
+def test_status_progress_with_model_stamp_truncates() -> None:
+    v = TurnStatusView(model_label="Grok 4.5")
+    lines = [f"Step {i}: " + ("x" * 80) for i in range(40)]
+    v.set_progress_lines(lines)
+    body = v.render()
+    assert len(body) <= 1900
+    assert body.startswith("> *Model: Grok 4.5*")
+    assert "Step 39:" in body
