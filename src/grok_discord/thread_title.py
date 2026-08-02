@@ -156,8 +156,11 @@ def is_provisional_title(name: str | None) -> bool:
     n = (name or "").strip()
     if n.lower() in _PROVISIONAL_NAMES:
         return True
-    # Raw first-message style: long, or ends mid-sentence / ellipsis from truncate
-    if len(n) > 55:
+    # Raw first-message style: long, or ends mid-sentence / ellipsis from truncate.
+    # Keep this in sync with _MAX_TITLE_LENGTH (the budget models are told to use
+    # for DISCORD_THREAD_RENAME) -- a stricter cutoff here flags a perfectly valid,
+    # instructed-length title as "still a stub" and drives it into the fallback loop.
+    if len(n) > _MAX_TITLE_LENGTH:
         return True
     if n.endswith("…") or n.endswith("..."):
         return True
@@ -329,6 +332,24 @@ def rename_instruction(
 
     parts.append("---")
     return "\n".join(parts) + "\n"
+
+
+def format_rename_status_suffix(
+    done_body: str, *, applied_title: str | None, applied_tag: str | None
+) -> str | None:
+    """Append "renamed → X" / "tag → Y" notes onto the terminal status body.
+
+    Returns ``None`` when neither a title nor a tag was applied this turn, so
+    the caller can skip the extra edit entirely.
+    """
+    bits: list[str] = []
+    if applied_title:
+        bits.append(f"renamed → {applied_title}")
+    if applied_tag:
+        bits.append(f"tag → {applied_tag}")
+    if not bits:
+        return None
+    return f"{done_body} · " + " · ".join(bits)
 
 
 def fallback_title_from_prompt(user_text: str, *, max_length: int = 60) -> str:

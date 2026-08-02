@@ -110,21 +110,52 @@ class SessionService:
             finally:
                 self._busy.discard(thread_id)
 
-    async def switch_model(self, thread_id: int, model_id: str) -> str:
+    async def switch_model(
+        self,
+        thread_id: int,
+        model_id: str,
+        *,
+        effort: str | None = None,
+    ) -> str:
         """Switch this thread's live ACP session to ``model_id``.
 
-        Ensures a session exists, calls the real ``session/set_model`` RPC
-        (not a chat passthrough), and persists the resolved model id to the
-        thread store. Raises :class:`AcpError` on failure (e.g. unknown
-        model id) — callers should surface that as an explicit error, not
-        forward the request to the model as chat.
+        Optional ``effort`` is applied in the same ``session/set_model`` RPC
+        (CLI-equivalent of ``/model <id> <effort>``). Persists model (and
+        effort when set) on the thread store.
         """
         session_id = await self.ensure_session(thread_id)
-        resolved = await self.broker.set_model(session_id, model_id)
+        resolved = await self.broker.set_model(
+            session_id, model_id, effort=effort
+        )
         record = await self.store.get(thread_id)
         cwd = record.cwd if record else str(self.default_cwd)
-        await self.store.save(thread_id, session_id, cwd, model=resolved)
+        await self.store.save(
+            thread_id, session_id, cwd, model=resolved, effort=effort
+        )
         return resolved
+
+    async def set_effort(self, thread_id: int, effort: str) -> tuple[str, str]:
+        """Set reasoning effort on the current model for this thread.
+
+        Re-issues ``session/set_model`` with the stored (or default) model id
+        plus ``reasoningEffort`` — same wire path as TUI ``/effort``.
+        Returns ``(model_id, effort)``.
+        """
+        session_id = await self.ensure_session(thread_id)
+        record = await self.store.get(thread_id)
+        model_id = (
+            (record.model if record else None)
+            or self.default_model
+            or "grok-4.5"
+        )
+        resolved = await self.broker.set_model(
+            session_id, model_id, effort=effort
+        )
+        cwd = record.cwd if record else str(self.default_cwd)
+        await self.store.save(
+            thread_id, session_id, cwd, model=resolved, effort=effort
+        )
+        return resolved, effort
 
     async def cancel(self, thread_id: int) -> bool:
         record = await self.store.get(thread_id)
@@ -165,6 +196,7 @@ class SessionService:
             "session_id": record.session_id if record else None,
             "cwd": record.cwd if record else str(self.default_cwd),
             "model": (record.model if record else None) or self.default_model,
+            "effort": record.effort if record else None,
             "busy": thread_id in self._busy,
             "agent_running": self.broker.is_running,
         }

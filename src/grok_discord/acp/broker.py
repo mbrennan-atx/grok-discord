@@ -21,6 +21,43 @@ logger = logging.getLogger(__name__)
 
 PermissionHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
+# Control-plane RPCs (initialize, session/new, set_model, …): hard wall.
+# Override with GROK_DISCORD_RPC_TIMEOUT_SEC.
+_DEFAULT_RPC_TIMEOUT_S = 120.0
+
+# session/prompt: idle budget that resets on tool completion (and agent text).
+# Stuck mid-tool dies after this many quiet seconds. Override with
+# GROK_DISCORD_PROMPT_IDLE_TIMEOUT_SEC. Was a hard 600s wall (too long when
+# hung, too short for healthy multi-tool turns).
+_DEFAULT_PROMPT_IDLE_TIMEOUT_S = 180.0
+
+# Absolute ceiling for one prompt turn regardless of activity.
+# Override with GROK_DISCORD_PROMPT_HARD_MAX_SEC.
+_DEFAULT_PROMPT_HARD_MAX_S = 7200.0
+
+_TOOL_DONE_STATUSES = frozenset(
+    {"completed", "cancelled", "canceled", "success", "failed", "error"}
+)
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return val if val > 0 else default
+
+
+def is_tool_complete_update(update: SessionUpdate) -> bool:
+    """True when a session/update reports a tool call finishing."""
+    if update.kind != "tool_call_update":
+        return False
+    status = (update.tool_status or "").strip().lower()
+    return status in _TOOL_DONE_STATUSES
+
 
 class AcpError(RuntimeError):
     def __init__(self, message: str, *, data: Any = None) -> None:
@@ -122,6 +159,9 @@ class AcpBroker:
         env: dict[str, str] | None = None,
         # Injectable process factory for tests (fake agent)
         process_factory: Callable[..., Awaitable[asyncio.subprocess.Process]] | None = None,
+        rpc_timeout_s: float | None = None,
+        prompt_idle_timeout_s: float | None = None,
+        prompt_hard_max_s: float | None = None,
     ) -> None:
         self.command = command
         self.model = model
@@ -129,6 +169,25 @@ class AcpBroker:
         self.extra_args = list(extra_args or [])
         self.env = env
         self._process_factory = process_factory
+        self.rpc_timeout_s = (
+            rpc_timeout_s
+            if rpc_timeout_s is not None
+            else _env_float("GROK_DISCORD_RPC_TIMEOUT_SEC", _DEFAULT_RPC_TIMEOUT_S)
+        )
+        self.prompt_idle_timeout_s = (
+            prompt_idle_timeout_s
+            if prompt_idle_timeout_s is not None
+            else _env_float(
+                "GROK_DISCORD_PROMPT_IDLE_TIMEOUT_SEC", _DEFAULT_PROMPT_IDLE_TIMEOUT_S
+            )
+        )
+        self.prompt_hard_max_s = (
+            prompt_hard_max_s
+            if prompt_hard_max_s is not None
+            else _env_float(
+                "GROK_DISCORD_PROMPT_HARD_MAX_SEC", _DEFAULT_PROMPT_HARD_MAX_S
+            )
+        )
 
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
@@ -256,7 +315,13 @@ class AcpBroker:
                     proc.kill()
                     await proc.wait()
 
-    async def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
+    async def request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> Any:
         if self._proc is None or self._proc.stdin is None:
             raise AcpError("agent process is not running")
 
@@ -269,11 +334,17 @@ class AcpBroker:
         msg = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
         await self._write(msg)
 
+        # None → control-plane default. session/prompt passes a hard max; idle
+        # kill for prompts is owned by prompt_turn (resets on tool completion).
+        wait_s = self.rpc_timeout_s if timeout is None else timeout
         try:
-            return await asyncio.wait_for(fut, timeout=600)
+            return await asyncio.wait_for(fut, timeout=wait_s)
         except TimeoutError as exc:
             self._pending.pop(req_id, None)
             raise AcpError(f"RPC timeout: {method}") from exc
+        except asyncio.CancelledError:
+            self._pending.pop(req_id, None)
+            raise
 
     async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         msg = {"jsonrpc": "2.0", "method": method, "params": params or {}}
@@ -315,17 +386,25 @@ class AcpBroker:
             while not q.empty():
                 q.get_nowait()
 
-    async def set_model(self, session_id: str, model_id: str) -> str:
+    async def set_model(
+        self,
+        session_id: str,
+        model_id: str,
+        *,
+        effort: str | None = None,
+    ) -> str:
         """Switch the live session's model via ACP ``session/set_model``.
 
-        Returns the resolved model id on success. Raises :class:`AcpError` on
-        failure (e.g. unknown model id) — callers must not fall back to
-        forwarding the request as chat text.
+        Optional ``effort`` is passed as ``reasoningEffort`` (and ``effort``)
+        so reasoning models pick up the CLI-equivalent level without a chat
+        passthrough. Returns the resolved model id on success.
         """
-        result = await self.request(
-            "session/set_model",
-            {"sessionId": session_id, "modelId": model_id},
-        )
+        params: dict[str, Any] = {"sessionId": session_id, "modelId": model_id}
+        if effort:
+            # Live agent accepts both names; send both for forward-compat.
+            params["reasoningEffort"] = effort
+            params["effort"] = effort
+        result = await self.request("session/set_model", params)
         # Observed shape: {"_meta": {"model": {"Ok": "<resolved-id>"}}} or
         # {"_meta": {"model": {"Err": "..."}}}. Tolerate a bare/empty result
         # too (spec says response is otherwise empty on success).
@@ -357,7 +436,15 @@ class AcpBroker:
         *,
         on_update: Callable[[SessionUpdate], Awaitable[None]] | None = None,
     ) -> TurnResult:
-        """Run one prompt turn; buffer answer text; invoke on_update for status."""
+        """Run one prompt turn; buffer answer text; invoke on_update for status.
+
+        ``session/prompt`` uses an **idle** timeout (default 120s), not a hard
+        wall for the whole turn. The idle clock resets whenever a tool call
+        completes (and when the agent streams message/thought chunks so a
+        long final answer does not get killed). Synthetic heartbeats do not
+        reset it. A separate hard max (default 2h) still bounds pathological
+        turns.
+        """
         async with self._turn_lock(session_id):
             q: asyncio.Queue[SessionUpdate | None] = asyncio.Queue()
             self._session_queues.setdefault(session_id, []).append(q)
@@ -368,6 +455,13 @@ class AcpBroker:
             usage_used: int | None = None
             usage_size: int | None = None
 
+            loop = asyncio.get_running_loop()
+            turn_started = loop.time()
+            # Idle budget starts at turn open; tool completion resets it.
+            last_progress = turn_started
+            idle_s = self.prompt_idle_timeout_s
+            hard_max_s = self.prompt_hard_max_s
+
             prompt_task = asyncio.create_task(
                 self.request(
                     "session/prompt",
@@ -375,10 +469,12 @@ class AcpBroker:
                         "sessionId": session_id,
                         "prompt": [{"type": "text", "text": text}],
                     },
+                    timeout=hard_max_s,
                 )
             )
 
-            last_heartbeat = asyncio.get_running_loop().time()
+            last_heartbeat = turn_started
+            result: Any = None
             try:
                 while True:
                     if prompt_task.done() and q.empty():
@@ -388,9 +484,35 @@ class AcpBroker:
                     except TimeoutError:
                         if prompt_task.done() and q.empty():
                             break
+                        now = loop.time()
+                        # Idle kill: no tool completion / agent output for idle_s.
+                        if now - last_progress >= idle_s:
+                            logger.warning(
+                                "session/prompt idle timeout session=%s idle=%.0fs",
+                                session_id,
+                                idle_s,
+                            )
+                            try:
+                                await self.cancel(session_id)
+                            except Exception:
+                                logger.debug(
+                                    "session/cancel after idle timeout failed",
+                                    exc_info=True,
+                                )
+                            if not prompt_task.done():
+                                prompt_task.cancel()
+                                try:
+                                    await prompt_task
+                                except (asyncio.CancelledError, AcpError):
+                                    pass
+                            raise AcpError(
+                                f"RPC idle timeout: session/prompt "
+                                f"(no tool completion or agent output for "
+                                f"{idle_s:.0f}s)"
+                            )
                         # Periodic heartbeat so Discord status doesn't look frozen
                         # during long tool/model phases with no session/update traffic.
-                        now = asyncio.get_running_loop().time()
+                        # Heartbeats intentionally do NOT reset last_progress.
                         if on_update is not None and now - last_heartbeat >= 15.0:
                             last_heartbeat = now
                             await on_update(
@@ -409,18 +531,23 @@ class AcpBroker:
 
                     if item.kind == "agent_message_chunk" and item.text:
                         answer_parts.append(item.text)
+                        last_progress = loop.time()
                     elif item.kind == "agent_thought_chunk" and item.text:
                         thought_parts.append(item.text)
+                        last_progress = loop.time()
                     elif item.kind == "tool_call":
                         if item.tool_title:
                             tool_titles.append(item.tool_title)
+                    elif item.kind == "tool_call_update":
+                        if is_tool_complete_update(item):
+                            last_progress = loop.time()
                     elif item.kind == "usage_update":
                         usage_used = item.usage_used
                         usage_size = item.usage_size
 
                     if on_update is not None:
                         await on_update(item)
-                        last_heartbeat = asyncio.get_running_loop().time()
+                        last_heartbeat = loop.time()
 
                 result = await prompt_task
             finally:

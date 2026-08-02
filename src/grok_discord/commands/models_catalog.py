@@ -109,8 +109,8 @@ def format_catalog(catalog: ModelCatalog, *, query: str | None = None) -> str:
         lines.append(f"{mark} `{m.id}`{tag}")
     lines.append("")
     lines.append(
-        "Switch (this thread's live session): `/model <id>` (autocomplete) "
-        "or type `/model hub-kimi-k2.6` as text."
+        "Switch: `/model <id>` · with effort: `/model <id> high` "
+        "(or slash `effort` option). Also `/effort high` on current model."
     )
     return "\n".join(lines)
 

@@ -139,6 +139,53 @@ def test_provisional_detects_raw_first_message() -> None:
     assert not is_provisional_title("Discord thread org tags & efficiency")
 
 
+def test_provisional_threshold_matches_instructed_max_length() -> None:
+    """Regression: a title at/under the 80-char budget models are told to use
+    (system prompt says "≤80 chars") must not be flagged as provisional, or a
+    perfectly valid title gets stuck in the rename fallback loop forever.
+    Bug found 2026-08-02: threshold was hardcoded to 55, out of sync with
+    _MAX_TITLE_LENGTH (80).
+    """
+    title_58_chars = "Grok Build + Anthropic subscription credits — not possible"
+    assert len(title_58_chars) == 58
+    assert not is_provisional_title(title_58_chars)
+
+    title_80_chars = "x" * 80
+    assert not is_provisional_title(title_80_chars)
+
+    title_81_chars = "x" * 81
+    assert is_provisional_title(title_81_chars)
+
+
+def test_format_rename_status_suffix() -> None:
+    """Regression: bot.py used to build this string as `meta = f"{meta} · " + ...`
+    with `meta` never assigned first, an UnboundLocalError that killed the
+    whole on_message handler (and with it, the turn's actual answer) any time
+    a rename or tag was applied. Found 2026-08-02 via a live Discord thread
+    where two consecutive replies never delivered any answer text.
+    """
+    from grok_discord.thread_title import format_rename_status_suffix
+
+    assert (
+        format_rename_status_suffix("✅ Done", applied_title=None, applied_tag=None)
+        is None
+    )
+    assert (
+        format_rename_status_suffix("✅ Done", applied_title="New Title", applied_tag=None)
+        == "✅ Done · renamed → New Title"
+    )
+    assert (
+        format_rename_status_suffix("✅ Done", applied_title=None, applied_tag="Code")
+        == "✅ Done · tag → Code"
+    )
+    assert (
+        format_rename_status_suffix(
+            "✅ Done", applied_title="New Title", applied_tag="Code"
+        )
+        == "✅ Done · renamed → New Title · tag → Code"
+    )
+
+
 def test_fallback_from_prompt() -> None:
     t = fallback_title_from_prompt(
         "my discord has a number of slash commands still registered from previous connections"

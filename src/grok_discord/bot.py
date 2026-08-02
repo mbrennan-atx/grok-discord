@@ -20,6 +20,12 @@ from grok_discord.commands.defs import (
     help_text,
     resolve_passthrough_prompt,
 )
+from grok_discord.commands.effort import (
+    EFFORT_LEVEL_SET,
+    EFFORT_SLASH_CHOICES,
+    normalize_effort,
+    parse_model_and_effort,
+)
 from grok_discord.commands.mcp_status import mcp_doctor_report
 from grok_discord.commands.models_catalog import (
     fetch_catalog,
@@ -43,6 +49,7 @@ from grok_discord.thread_title import (
     PROVISIONAL_THREAD_NAME,
     extract_thread_directives,
     fallback_title_from_prompt,
+    format_rename_status_suffix,
     infer_tag,
     is_provisional_title,
     rename_instruction,
@@ -168,15 +175,26 @@ class GrokDiscordBot(commands.Bot):
 
         @self.tree.command(
             name="model",
-            description="List CLI models (omit name) or switch model (with name)",
+            description="List models, or switch model (+ optional effort)",
         )
         @app_commands.describe(
-            name="Model id (autocomplete). Omit to list all available models."
+            name="Model id (autocomplete). Omit to list all available models.",
+            effort="Reasoning effort for this session (reasoning models only)",
+        )
+        @app_commands.choices(
+            effort=[
+                app_commands.Choice(name=level, value=level)
+                for level in EFFORT_SLASH_CHOICES
+            ]
         )
         async def model(
-            interaction: discord.Interaction, name: str | None = None
+            interaction: discord.Interaction,
+            name: str | None = None,
+            effort: str | None = None,
         ) -> None:
-            await self._slash_model(interaction, name=name or "")
+            await self._slash_model(
+                interaction, name=name or "", effort=effort or ""
+            )
 
         @model.autocomplete("name")
         async def model_name_autocomplete(
@@ -186,13 +204,19 @@ class GrokDiscordBot(commands.Bot):
 
         @self.tree.command(
             name="effort",
-            description="Show or set reasoning effort (low/medium/high/xhigh)",
+            description="Show or set reasoning effort on the current model",
         )
         @app_commands.describe(level="Effort level (omit to show current)")
+        @app_commands.choices(
+            level=[
+                app_commands.Choice(name=level, value=level)
+                for level in EFFORT_SLASH_CHOICES
+            ]
+        )
         async def effort(
             interaction: discord.Interaction, level: str | None = None
         ) -> None:
-            await self._slash_passthrough(interaction, "effort", arg=level or "")
+            await self._slash_effort(interaction, level=level or "")
 
         @self.tree.command(
             name="doctor", description="Grok environment / terminal diagnostic report"
@@ -202,9 +226,16 @@ class GrokDiscordBot(commands.Bot):
 
         # Ensure catalog and registered set stay aligned (tests + future adds).
         registered = {c.name for c in self.tree.get_commands()}
-        expected = {"stop", "new", "status", "help", "restart", "mcps", "model"} | {
-            c.name for c in GROK_PASSTHROUGH
-        }
+        expected = {
+            "stop",
+            "new",
+            "status",
+            "help",
+            "restart",
+            "mcps",
+            "model",
+            "effort",
+        } | {c.name for c in GROK_PASSTHROUGH}
         missing = expected - registered
         if missing:
             raise RuntimeError(f"slash commands not registered: {sorted(missing)}")
@@ -416,6 +447,9 @@ class GrokDiscordBot(commands.Bot):
             await self._reply_model_command(
                 thread, arg, reply=reply, author=author
             )
+            return
+        if cmd == "effort":
+            await self._reply_effort_command(thread, arg, reply=reply)
             return
 
         prompt = resolve_passthrough_prompt(cmd, arg)
@@ -650,6 +684,7 @@ class GrokDiscordBot(commands.Bot):
             status_view.set_progress_lines(progress.progress_lines())
 
         async def on_update(update: SessionUpdate) -> None:
+            now = asyncio.get_running_loop().time()
             if update.kind == "tool_call":
                 progress.on_tool()
                 _sync_progress_status()
@@ -658,6 +693,7 @@ class GrokDiscordBot(commands.Bot):
                     title=update.tool_title,
                     kind=update.tool_kind,
                     status=update.tool_status,
+                    now=now,
                 )
             elif update.kind == "tool_call_update":
                 # tool_call_update also counts as tool activity so pre-tool
@@ -675,16 +711,19 @@ class GrokDiscordBot(commands.Bot):
                     title=update.tool_title,
                     kind=update.tool_kind,
                     status=update.tool_status,
+                    now=now,
                 )
             elif update.kind == "agent_message_chunk" and update.text:
                 progress.on_agent_text(update.text, message_id=update.message_id)
                 _sync_progress_status()
-                await _edit_status(status_view.render())
+                await _edit_status(status_view.render(now=now))
                 return
             elif update.kind == "heartbeat":
-                elapsed = int(asyncio.get_running_loop().time() - started)
+                elapsed = int(now - started)
                 await _edit_status(
-                    status_view.render(elapsed_s=elapsed, heartbeat=True),
+                    status_view.render(
+                        elapsed_s=elapsed, heartbeat=True, now=now
+                    ),
                     force=True,
                 )
                 return
@@ -692,7 +731,7 @@ class GrokDiscordBot(commands.Bot):
                 # thoughts / other — don't thrash the status line
                 return
 
-            await _edit_status(status_view.render())
+            await _edit_status(status_view.render(now=now))
 
         try:
             # Don't hold typing for the whole turn (can last minutes); pulse via heartbeat.
@@ -703,12 +742,21 @@ class GrokDiscordBot(commands.Bot):
             logger.exception("Turn failed in thread %s", thread.id)
             # Restart mid-turn closes the HTTP session — don't cascade that into
             # another unhandled error in the exception path.
-            fail_body = _with_model_stamp(f"❌ {exc}")[:1900]
+            end = asyncio.get_running_loop().time()
+            fail_body = status_view.render_done(
+                stop_reason=str(exc),
+                elapsed_s=end - started,
+                now=end,
+                ok=False,
+            )
+            # Prefer structured timeline; fall back to plain error if empty-ish.
+            if "❌" not in fail_body:
+                fail_body = _with_model_stamp(f"❌ {exc}")[:1900]
             try:
-                await status_msg.edit(content=fail_body)
+                await status_msg.edit(content=fail_body[:1900])
             except Exception:
                 try:
-                    await thread.send(fail_body)
+                    await thread.send(fail_body[:1900])
                 except Exception:
                     logger.debug(
                         "could not report turn failure to Discord (session closed?)",
@@ -716,16 +764,17 @@ class GrokDiscordBot(commands.Bot):
                     )
             return
 
-        meta = f"✅ Done · {result.stop_reason}"
-        n_tools = status_view.tool_count or len(result.tool_titles)
-        if n_tools:
-            meta += f" · {n_tools} tools"
-        if status_view.failed:
-            meta += f" · {status_view.failed} failed"
-        if result.usage_used is not None and result.usage_size:
-            meta += f" · ctx {result.usage_used}/{result.usage_size}"
+        end = asyncio.get_running_loop().time()
+        done_body = status_view.render_done(
+            stop_reason=result.stop_reason,
+            elapsed_s=end - started,
+            usage_used=result.usage_used,
+            usage_size=result.usage_size,
+            now=end,
+            ok=True,
+        )
         try:
-            await status_msg.edit(content=_with_model_stamp(meta)[:1900])
+            await status_msg.edit(content=done_body[:1900])
         except discord.HTTPException:
             pass
 
@@ -805,13 +854,10 @@ class GrokDiscordBot(commands.Bot):
                     # After forced fallbacks, stop re-prompting this process
                     self._rename_attempts[thread.id] = 3
 
-            bits: list[str] = []
-            if applied_title:
-                bits.append(f"renamed → {applied_title}")
-            if applied_tag:
-                bits.append(f"tag → {applied_tag}")
-            if bits:
-                meta = f"{meta} · " + " · ".join(bits)
+            meta = format_rename_status_suffix(
+                done_body, applied_title=applied_title, applied_tag=applied_tag
+            )
+            if meta:
                 try:
                     await status_msg.edit(content=_with_model_stamp(meta)[:1900])
                 except discord.HTTPException:
@@ -938,11 +984,16 @@ class GrokDiscordBot(commands.Bot):
         ]
 
     async def _slash_model(
-        self, interaction: discord.Interaction, *, name: str = ""
+        self,
+        interaction: discord.Interaction,
+        *,
+        name: str = "",
+        effort: str = "",
     ) -> None:
         if not await self._gate(interaction):
             return
         name = (name or "").strip()
+        effort_opt = (effort or "").strip()
         if not name:
             await interaction.response.defer(thinking=True)
             text = await self._model_list_text()
@@ -956,7 +1007,27 @@ class GrokDiscordBot(commands.Bot):
         if thread is None:
             return
         await interaction.response.defer(thinking=True)
-        result = await self._switch_model(thread.id, name)
+        model_id, from_name = parse_model_and_effort(name)
+        level = normalize_effort(effort_opt) or from_name
+        if effort_opt and level is None:
+            await interaction.followup.send(
+                f"❌ Unknown effort `{effort_opt}`. "
+                f"Use one of: {', '.join(EFFORT_SLASH_CHOICES)}."
+            )
+            return
+        result = await self._switch_model(thread.id, model_id, effort=level)
+        await interaction.followup.send(result)
+
+    async def _slash_effort(
+        self, interaction: discord.Interaction, *, level: str = ""
+    ) -> None:
+        if not await self._gate(interaction):
+            return
+        thread = await self._require_thread(interaction)
+        if thread is None:
+            return
+        await interaction.response.defer(thinking=True)
+        result = await self._set_effort(thread.id, level)
         await interaction.followup.send(result)
 
     async def _reply_model_command(
@@ -967,6 +1038,7 @@ class GrokDiscordBot(commands.Bot):
         reply,
         author: discord.abc.User | None = None,
     ) -> None:
+        del author
         arg = (arg or "").strip()
         if not arg:
             await reply("📋 Loading model catalog…")
@@ -974,13 +1046,34 @@ class GrokDiscordBot(commands.Bot):
             for chunk in chunk_message(text) or ["_No models._"]:
                 await reply(chunk)
             return
-        result = await self._switch_model(thread.id, arg)
+        model_id, effort = parse_model_and_effort(arg)
+        if not model_id:
+            await reply("❌ Usage: `/model <id> [effort]`")
+            return
+        result = await self._switch_model(thread.id, model_id, effort=effort)
         await reply(result)
 
-    async def _switch_model(self, thread_id: int, model_id: str) -> str:
-        """Validate ``model_id`` against the catalog and switch the live
-        ACP session via ``session/set_model`` — never forwarded as chat.
-        Returns a Discord-ready confirmation or error message.
+    async def _reply_effort_command(
+        self,
+        thread: discord.Thread,
+        arg: str,
+        *,
+        reply,
+    ) -> None:
+        result = await self._set_effort(thread.id, arg)
+        await reply(result)
+
+    async def _switch_model(
+        self,
+        thread_id: int,
+        model_id: str,
+        *,
+        effort: str | None = None,
+    ) -> str:
+        """Validate ``model_id`` and switch via ``session/set_model``.
+
+        Optional ``effort`` is sent as ``reasoningEffort`` on the same RPC
+        (CLI-equivalent of ``/model <id> <effort>``).
         """
         try:
             catalog = await fetch_catalog(self.config.grok_command)
@@ -994,12 +1087,63 @@ class GrokDiscordBot(commands.Bot):
                 "valid ids."
             )
 
+        if effort is not None and effort not in EFFORT_LEVEL_SET:
+            return (
+                f"❌ Unknown effort `{effort}`. "
+                f"Use one of: {', '.join(EFFORT_SLASH_CHOICES)}."
+            )
+
         try:
-            resolved = await self.sessions.switch_model(thread_id, model_id)
+            resolved = await self.sessions.switch_model(
+                thread_id, model_id, effort=effort
+            )
         except AcpError as exc:
-            logger.warning("session/set_model failed for %s: %s", model_id, exc)
+            logger.warning(
+                "session/set_model failed for %s effort=%s: %s",
+                model_id,
+                effort,
+                exc,
+            )
             return f"❌ Could not switch to `{model_id}`: {exc}"
+        if effort:
+            return f"✅ Switched to `{resolved}` · effort `{effort}`."
         return f"✅ Switched to `{resolved}`."
+
+    async def _set_effort(self, thread_id: int, level: str) -> str:
+        """Show or set reasoning effort for this thread (gateway-owned RPC)."""
+        level = (level or "").strip()
+        if not level:
+            try:
+                st = await self.sessions.status(thread_id)
+            except Exception as exc:
+                return f"❌ Could not read session status: {exc}"
+            mid = st.get("model") or "default"
+            eff = st.get("effort")
+            eff_s = (
+                f"`{eff}`"
+                if eff
+                else "_(not set; uses `[models].default_reasoning_effort`)_"
+            )
+            return (
+                f"**model** `{mid}`\n"
+                f"**effort** {eff_s}\n"
+                f"Set with `/effort high` or `/model <id> high`."
+            )
+
+        normalized = normalize_effort(level)
+        if normalized is None:
+            return (
+                f"❌ Unknown effort `{level}`. "
+                f"Use one of: {', '.join(EFFORT_SLASH_CHOICES)}."
+            )
+        try:
+            model_id, effort = await self.sessions.set_effort(
+                thread_id, normalized
+            )
+        except AcpError as exc:
+            logger.warning("set_effort failed: %s", exc)
+            return f"❌ Could not set effort `{normalized}`: {exc}"
+        return f"✅ Effort `{effort}` on `{model_id}`."
 
     async def _model_list_text(self, *, query: str | None = None) -> str:
         try:
@@ -1081,10 +1225,13 @@ class GrokDiscordBot(commands.Bot):
 
     @staticmethod
     def _format_status(st: dict[str, object]) -> str:
+        effort = st.get("effort")
+        effort_s = f"`{effort}`" if effort else "—"
         return (
             f"**session** `{st.get('session_id') or '—'}`\n"
             f"**cwd** `{st.get('cwd')}`\n"
             f"**model** `{st.get('model') or 'default'}`\n"
+            f"**effort** {effort_s}\n"
             f"**busy** {st.get('busy')} · **agent** {st.get('agent_running')}"
         )
 

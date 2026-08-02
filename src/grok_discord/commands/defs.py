@@ -39,6 +39,7 @@ GATEWAY_COMMANDS: tuple[str, ...] = (
     "mcp",  # text alias → same as /mcps
     "model",  # list via grok models; switch is gateway-owned session/set_model
     "models",  # text alias → list catalog
+    "effort",  # gateway-owned session/set_model + reasoningEffort
 )
 
 # Grok builtins safe/useful over ACP (text responses, no pure TUI modals).
@@ -61,15 +62,7 @@ GROK_PASSTHROUGH: tuple[PassthroughCmd, ...] = (
         arg_name="note",
         arg_description="Optional note about what to keep",
     ),
-    # /model is gateway-owned (catalog list + session/set_model RPC switch) —
-    # not pure passthrough, and no longer a chat-forwarded prompt on switch.
-    PassthroughCmd(
-        name="effort",
-        grok_name="effort",
-        description="Show or set reasoning effort (low/medium/high/xhigh)",
-        arg_name="level",
-        arg_description="Effort level (omit to show current)",
-    ),
+    # /model and /effort are gateway-owned (session/set_model + reasoningEffort).
     PassthroughCmd(
         name="doctor",
         grok_name="doctor",
@@ -124,8 +117,9 @@ def help_text(*, home_channel_ids: frozenset[int]) -> str:
         "• `/status` — gateway session map (id, cwd, model, busy)",
         "• `/restart` — restart this gateway (systemd)",
         "• `/mcps [name]` — MCP server health (via `grok mcp doctor`)",
-        "• `/model [id]` — list all CLI models (omit id) or switch this "
-        "thread's live session (with id / autocomplete)",
+        "• `/model [id] [effort]` — list models, or switch this thread "
+        "(optional effort: low/medium/high/xhigh/…)",
+        "• `/effort [level]` — show or set reasoning effort on current model",
         "• `/help` — this message",
         "",
         "**MCP tools in chat**",

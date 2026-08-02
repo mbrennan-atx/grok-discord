@@ -55,14 +55,18 @@ async def test_switch_model_valid_id_switches_and_confirms(
     await service.ensure_session(thread_id)
 
     with patch("grok_discord.bot.fetch_catalog", new=AsyncMock(return_value=_fake_catalog())):
-        reply = await bot._switch_model(thread_id, "hub-claude-5-sonnet")
+        reply = await bot._switch_model(
+            thread_id, "hub-claude-5-sonnet", effort="high"
+        )
 
     assert "✅" in reply
     assert "hub-claude-5-sonnet" in reply
+    assert "effort" in reply and "high" in reply
 
     record = await service.store.get(thread_id)
     assert record is not None
     assert record.model == "hub-claude-5-sonnet"
+    assert record.effort == "high"
 
 
 @pytest.mark.asyncio

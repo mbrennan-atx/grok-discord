@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS threads (
     model       TEXT,
     title       TEXT,
     tag         TEXT,
+    effort      TEXT,
     created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
     updated_at  TEXT    NOT NULL DEFAULT (datetime('now'))
 );
@@ -22,6 +23,7 @@ CREATE TABLE IF NOT EXISTS threads (
 
 _MIGRATIONS = (
     "ALTER TABLE threads ADD COLUMN tag TEXT",
+    "ALTER TABLE threads ADD COLUMN effort TEXT",
 )
 
 
@@ -33,6 +35,7 @@ class ThreadRecord:
     model: str | None
     title: str | None
     tag: str | None = None
+    effort: str | None = None
 
 
 class ThreadStore:
@@ -49,12 +52,14 @@ class ThreadStore:
         await self._db.commit()
 
     async def _migrate(self) -> None:
-        """Idempotent column adds for older DBs created before ``tag`` existed."""
+        """Idempotent column adds for older DBs (tag, effort, …)."""
         assert self._db is not None
         cur = await self._db.execute("PRAGMA table_info(threads)")
         cols = {row[1] for row in await cur.fetchall()}
         if "tag" not in cols:
             await self._db.execute("ALTER TABLE threads ADD COLUMN tag TEXT")
+        if "effort" not in cols:
+            await self._db.execute("ALTER TABLE threads ADD COLUMN effort TEXT")
 
     async def close(self) -> None:
         if self._db is not None:
@@ -68,13 +73,15 @@ class ThreadStore:
 
     async def get(self, thread_id: int) -> ThreadRecord | None:
         cur = await self._conn().execute(
-            "SELECT thread_id, session_id, cwd, model, title, tag "
+            "SELECT thread_id, session_id, cwd, model, title, tag, effort "
             "FROM threads WHERE thread_id = ?",
             (thread_id,),
         )
         row = await cur.fetchone()
         if row is None:
             return None
+        # effort may be missing on very old rows before migration re-read
+        keys = row.keys()
         return ThreadRecord(
             thread_id=row["thread_id"],
             session_id=row["session_id"],
@@ -82,6 +89,7 @@ class ThreadStore:
             model=row["model"],
             title=row["title"],
             tag=row["tag"],
+            effort=row["effort"] if "effort" in keys else None,
         )
 
     async def save(
@@ -93,20 +101,22 @@ class ThreadStore:
         model: str | None = None,
         title: str | None = None,
         tag: str | None = None,
+        effort: str | None = None,
     ) -> None:
         await self._conn().execute(
             """
-            INSERT INTO threads (thread_id, session_id, cwd, model, title, tag)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO threads (thread_id, session_id, cwd, model, title, tag, effort)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(thread_id) DO UPDATE SET
                 session_id = excluded.session_id,
                 cwd = excluded.cwd,
                 model = COALESCE(excluded.model, threads.model),
                 title = COALESCE(excluded.title, threads.title),
                 tag = COALESCE(excluded.tag, threads.tag),
+                effort = COALESCE(excluded.effort, threads.effort),
                 updated_at = datetime('now')
             """,
-            (thread_id, session_id, cwd, model, title, tag),
+            (thread_id, session_id, cwd, model, title, tag, effort),
         )
         await self._conn().commit()
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from fake_agent import spawn_fake_agent_process
 
@@ -81,3 +83,171 @@ def test_pick_allow_prefers_always() -> None:
         }
     )
     assert oid == "allow-always"
+
+
+def test_is_tool_complete_update() -> None:
+    from grok_discord.acp.broker import is_tool_complete_update
+    from grok_discord.acp.types import SessionUpdate
+
+    done = SessionUpdate(
+        session_id="s", kind="tool_call_update", tool_status="completed"
+    )
+    pending = SessionUpdate(
+        session_id="s", kind="tool_call_update", tool_status="in_progress"
+    )
+    call = SessionUpdate(session_id="s", kind="tool_call", tool_status="pending")
+    assert is_tool_complete_update(done) is True
+    assert is_tool_complete_update(pending) is False
+    assert is_tool_complete_update(call) is False
+
+
+async def _spawn_stall_agent(_argv: list[str]) -> asyncio.subprocess.Process:
+    """Agent that accepts session/prompt but never finishes it."""
+    driver = r"""
+import sys, json
+sessions = {}
+n = 0
+def sid():
+    global n
+    n += 1
+    return f"sess-stall-{n}"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    def reply(result=None, error=None):
+        if req_id is None:
+            return
+        out = {"jsonrpc": "2.0", "id": req_id}
+        if error is not None:
+            out["error"] = error
+        else:
+            out["result"] = result
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.stdout.flush()
+    def notify(method, params):
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":method,"params":params}) + "\n")
+        sys.stdout.flush()
+    if method == "initialize":
+        reply({"protocolVersion":1,"agentCapabilities":{"loadSession":True,"sessionCapabilities":{"resume":{},"close":{}}}})
+    elif method == "session/new":
+        s = sid(); sessions[s]=[]; reply({"sessionId": s})
+    elif method == "session/cancel":
+        pass
+    elif method == "session/prompt":
+        s = str(params.get("sessionId"))
+        notify("session/update", {"sessionId": s, "update": {"sessionUpdate":"tool_call","toolCallId":"t1","title":"hang","kind":"other","status":"pending"}})
+        # never complete tool, never reply — idle timeout must fire
+    else:
+        if req_id is not None:
+            reply({})
+"""
+    return await asyncio.create_subprocess_exec(
+        "python3",
+        "-c",
+        driver,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        limit=16 * 1024 * 1024,
+    )
+
+
+async def _spawn_slow_tools_agent(_argv: list[str]) -> asyncio.subprocess.Process:
+    """Agent with two tools that complete after short sleeps; total > idle."""
+    driver = r"""
+import sys, json, time
+sessions = {}
+n = 0
+def sid():
+    global n
+    n += 1
+    return f"sess-slow-{n}"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    def reply(result=None, error=None):
+        if req_id is None:
+            return
+        out = {"jsonrpc": "2.0", "id": req_id}
+        if error is not None:
+            out["error"] = error
+        else:
+            out["result"] = result
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.stdout.flush()
+    def notify(method, params):
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":method,"params":params}) + "\n")
+        sys.stdout.flush()
+    if method == "initialize":
+        reply({"protocolVersion":1,"agentCapabilities":{"loadSession":True,"sessionCapabilities":{"resume":{},"close":{}}}})
+    elif method == "session/new":
+        s = sid(); sessions[s]=[]; reply({"sessionId": s})
+    elif method == "session/prompt":
+        s = str(params.get("sessionId"))
+        for i in range(2):
+            tid = f"t{i}"
+            notify("session/update", {"sessionId": s, "update": {"sessionUpdate":"tool_call","toolCallId":tid,"title":f"tool-{i}","kind":"other","status":"pending"}})
+            time.sleep(0.45)
+            notify("session/update", {"sessionId": s, "update": {"sessionUpdate":"tool_call_update","toolCallId":tid,"status":"completed"}})
+        notify("session/update", {"sessionId": s, "update": {"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"done after tools"}}})
+        reply({"stopReason":"end_turn"})
+    else:
+        if req_id is not None:
+            reply({})
+"""
+    return await asyncio.create_subprocess_exec(
+        "python3",
+        "-c",
+        driver,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        limit=16 * 1024 * 1024,
+    )
+
+
+@pytest.mark.asyncio
+async def test_prompt_idle_timeout_when_tool_stalls() -> None:
+    b = AcpBroker(
+        process_factory=_spawn_stall_agent,
+        prompt_idle_timeout_s=0.8,
+        prompt_hard_max_s=30.0,
+        rpc_timeout_s=5.0,
+    )
+    await b.start()
+    try:
+        sid = await b.session_new("/tmp")
+        with pytest.raises(AcpError, match="RPC idle timeout: session/prompt"):
+            await b.prompt_turn(sid, "hang please")
+    finally:
+        await b.stop()
+
+
+@pytest.mark.asyncio
+async def test_prompt_idle_resets_on_tool_complete() -> None:
+    """Two ~0.45s tools with idle=0.7s: total > idle but completes reset it."""
+    b = AcpBroker(
+        process_factory=_spawn_slow_tools_agent,
+        prompt_idle_timeout_s=0.7,
+        prompt_hard_max_s=30.0,
+        rpc_timeout_s=5.0,
+    )
+    await b.start()
+    try:
+        sid = await b.session_new("/tmp")
+        result = await b.prompt_turn(sid, "slow tools")
+        assert result.stop_reason == "end_turn"
+        assert "done after tools" in result.answer_text
+        assert result.tool_titles == ["tool-0", "tool-1"]
+    finally:
+        await b.stop()

@@ -91,6 +91,8 @@ class FakeAcpAgent:
 
         if method == "session/set_model":
             model_id = str(params.get("modelId") or "")
+            # effort / reasoningEffort accepted (ignored by fake; real agent applies)
+            _ = params.get("effort") or params.get("reasoningEffort")
             if model_id == "bogus-model":
                 out.append(
                     {
@@ -258,6 +260,7 @@ for line in sys.stdin:
         pass
     elif method == "session/set_model":
         model_id = params.get("modelId") or ""
+        # effort / reasoningEffort accepted (CLI parity; fake ignores payload)
         if model_id == "bogus-model":
             reply(error={"code": -32602, "message": "Invalid params", "data": "unknown model id"})
         else:

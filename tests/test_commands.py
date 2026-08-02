@@ -14,10 +14,9 @@ def test_passthrough_session_info():
 
 def test_passthrough_with_args():
     assert resolve_passthrough_prompt("compact", "keep auth") == "/compact keep auth"
-    # /model is gateway-owned (catalog list + session/set_model RPC switch),
-    # never a chat-forwarded prompt
+    # /model and /effort are gateway-owned (session/set_model + reasoningEffort)
     assert resolve_passthrough_prompt("model", "grok-4") is None
-    assert resolve_passthrough_prompt("effort", "high") == "/effort high"
+    assert resolve_passthrough_prompt("effort", "high") is None
     assert resolve_passthrough_prompt("context") == "/context"
     assert resolve_passthrough_prompt("doctor") == "/doctor"
 
@@ -35,6 +34,7 @@ def test_text_commands_include_gateway_and_passthrough():
     assert "compact" in TEXT_COMMANDS
     assert "model" in TEXT_COMMANDS
     assert "models" in TEXT_COMMANDS
+    assert "effort" in TEXT_COMMANDS
 
 
 def test_help_text_lists_commands():
