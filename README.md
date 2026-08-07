@@ -8,7 +8,7 @@ One Discord bot process, one Grok agent backend, always-approve tools for unatte
 Discord thread  →  grok-discord  →  grok agent stdio (ACP)  →  ~/.grok
 ```
 
-- **Answer mode `finalize`** (default): tool/status updates stream live (icon line + blockquoted intermediate narrations); final assistant markdown is posted once per turn with intermediate lines quoted under `-# intermediate` (Discord-safe chunking).
+- **Answer mode `finalize`** (default): tool/status updates stream live (icon line + blockquoted intermediate narrations); final assistant markdown is posted once per turn with intermediate lines quoted under `-# intermediate` (Discord-safe chunking). Unfenced GFM pipe tables are rewritten to labeled bullets (Discord does not render tables; fencing them as monospace is avoided).
 - **Sessions**: SQLite maps `thread_id → acp_session_id`; Grok owns history under `~/.grok/sessions/`.
 - **MCP / skills / auth**: entirely Grok’s (`~/.grok/config.toml`, credentials). This process does not re-host MCP. Chat turns already use MCP tools through the ACP agent. `/mcps` runs `grok mcp doctor` for a health inventory.
 
