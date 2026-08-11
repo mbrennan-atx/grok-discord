@@ -785,14 +785,18 @@ class GrokDiscordBot(commands.Bot):
         # If we fell back to raw answer_text, still stamp the model.
         if answer and model_label and not answer.lstrip().startswith("> *Model:"):
             answer = f"{model_stamp}\n\n{answer}"
-        if ask_meta:
-            new_title: str | None = None
-            new_tag: str | None = None
-            if answer:
-                answer, new_title, new_tag = extract_thread_directives(
-                    answer, available_tags=available_tags or None
-                )
+        # Always strip control lines, even when we're not actively asking for
+        # them this turn — models can keep emitting DISCORD_THREAD_RENAME /
+        # DISCORD_THREAD_TAG out of habit from earlier turns in the same
+        # session, and those must never leak into what the user sees.
+        new_title: str | None = None
+        new_tag: str | None = None
+        if answer:
+            answer, new_title, new_tag = extract_thread_directives(
+                answer, available_tags=available_tags or None
+            )
 
+        if ask_meta:
             applied_title: str | None = None
             applied_tag: str | None = None
 
