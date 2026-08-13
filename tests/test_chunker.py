@@ -57,3 +57,84 @@ def test_fenced_code_not_rewritten_as_table() -> None:
     out = chunk_message(text)[0]
     assert out.startswith("```")
     assert "| a | b |" in out
+
+
+def test_discord_chunk_marker_splits_and_is_stripped() -> None:
+    text = "first piece\n\nDISCORD_CHUNK\n\nsecond piece"
+    assert chunk_message(text) == ["first piece", "second piece"]
+
+
+def test_discord_chunk_marker_accepts_colon() -> None:
+    text = "alpha\nDISCORD_CHUNK:\nbeta"
+    assert chunk_message(text) == ["alpha", "beta"]
+
+
+def test_discord_chunk_then_safety_split() -> None:
+    short_a = "A paragraph that fits."
+    long_b = "B paragraph one.\n\n" + ("B more. " * 80)
+    text = f"{short_a}\nDISCORD_CHUNK\n{long_b}"
+    chunks = chunk_message(text, max_chars=300)
+    assert chunks[0] == short_a
+    assert len(chunks) >= 3
+    assert all("DISCORD_CHUNK" not in c for c in chunks)
+    assert all(len(c) <= 300 + 10 for c in chunks)  # fence close may add a few
+
+
+def test_split_before_heading() -> None:
+    first = "Intro paragraph. " * 20
+    rest = "More body under the heading. " * 30
+    text = first + "\n\n## Next section\n\n" + rest
+    chunks = chunk_message(text, max_chars=400)
+    assert len(chunks) >= 2
+    assert chunks[0].startswith("Intro")
+    assert any(c.lstrip().startswith("## Next section") for c in chunks[1:])
+
+
+def test_split_before_opening_fence_when_intro_fits() -> None:
+    # Intro must be >= max_chars/3 so the opener starts the next message.
+    intro = ("Here is the script we are about to run. " * 3) + "\n\n"
+    body = "x = 1\n" * 80
+    text = intro + "```python\n" + body + "```"
+    chunks = chunk_message(text, max_chars=200)
+    assert "```" not in chunks[0]
+    assert chunks[1].startswith("```python")
+    for c in chunks:
+        assert c.count("```") % 2 == 0
+
+
+def test_does_not_split_inside_url() -> None:
+    prefix = "See docs at "
+    url = "https://roku.atlassian.net/wiki/spaces/DEVX/pages/" + ("x" * 80)
+    suffix = " for the rest of the writeup " + ("more words " * 40)
+    text = prefix + url + suffix
+    chunks = chunk_message(text, max_chars=200)
+    joined_urls = " ".join(chunks)
+    assert url in joined_urls.replace(" ", "") or any(url in c for c in chunks)
+    for c in chunks:
+        # A chunk must not start with the tail of the URL (no scheme).
+        stripped = c.lstrip()
+        if stripped.startswith("x") and "https://" not in stripped[:20]:
+            raise AssertionError(f"URL was split mid-token: {c[:60]!r}")
+
+
+def test_does_not_split_inside_markdown_link() -> None:
+    label = "R" * 40
+    dest = "https://roku.atlassian.net/browse/RDP-31487"
+    after = " and then a lot more explanation " + ("words " * 50)
+    text = f"See [{label}]({dest})" + after
+    chunks = chunk_message(text, max_chars=180)
+    full = "".join(chunks)
+    assert f"[{label}]({dest})" in full
+    for c in chunks:
+        assert "RDP-31487)" not in c or "[" in c
+
+
+def test_list_items_split_between_items() -> None:
+    items = [f"- item {i} with some extra padding text" for i in range(20)]
+    text = "\n".join(items)
+    chunks = chunk_message(text, max_chars=200)
+    assert len(chunks) >= 2
+    for c in chunks:
+        # Each chunk should start on an item boundary, not mid-item.
+        first = c.lstrip().splitlines()[0]
+        assert first.startswith("- item")

@@ -8,7 +8,7 @@ One Discord bot process, one Grok agent backend, always-approve tools for unatte
 Discord thread  →  grok-discord  →  grok agent stdio (ACP)  →  ~/.grok
 ```
 
-- **Answer mode `finalize`** (default): tool/status updates stream live (icon line + blockquoted intermediate narrations); final assistant markdown is posted once per turn with intermediate lines quoted under `-# intermediate` (Discord-safe chunking). Unfenced GFM pipe tables are rewritten to labeled bullets (Discord does not render tables; fencing them as monospace is avoided).
+- **Answer mode `finalize`** (default): tool/status updates stream live (icon line + blockquoted intermediate narrations); final assistant markdown is posted once per turn with intermediate lines quoted under `-# intermediate` (Discord-safe chunking). Unfenced GFM pipe tables are rewritten to labeled bullets (Discord does not render tables; fencing them as monospace is avoided). Long answers may insert a `DISCORD_CHUNK` line to force a message boundary; the gateway also splits at headings, closed fences, and paragraphs.
 - **Sessions**: SQLite maps `thread_id → acp_session_id`; Grok owns history under `~/.grok/sessions/`.
 - **MCP / skills / auth**: entirely Grok’s (`~/.grok/config.toml`, credentials). This process does not re-host MCP. Chat turns already use MCP tools through the ACP agent. `/mcps` runs `grok mcp doctor` for a health inventory.
 
@@ -179,6 +179,8 @@ DISCORD_THREAD_TAG: <tag name>
 ```
 
 The gateway renames/tags the thread, strips those lines from the visible answer, and records both in SQLite so it stops re-prompting. If the model omits a tag, a keyword heuristic picks one (default **Quick ask**). After three misses, fallbacks force a title + tag so the loop ends.
+
+Long answers may also emit a standalone `DISCORD_CHUNK` line between Discord messages. The gateway splits there first, then safety-splits any leftover piece at ~1950 chars on heading / fence / paragraph / list boundaries. The marker is never shown to the user.
 
 `/new` clears stored title + tag (rename/tag re-prompt on the next message). Disable with `GROK_AUTO_RENAME_THREADS=0` / `GROK_AUTO_TAG_THREADS=0`.
 

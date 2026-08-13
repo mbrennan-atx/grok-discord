@@ -27,8 +27,11 @@ Implications:
   inside code fences. Discord does not render tables; use labeled bullets
   (`- **Label:** value`). Fences are for real code, commands, or logs only.
 - Links in prose or bullets (clickable). Never bury URLs inside fences.
-- Final answers are posted as Discord messages (chunked). Scannable chat
-  markdown only — not TUI dumps.
+- Final answers become Discord messages (2000-char cap). Prefer one
+  message. If longer, put a line containing only DISCORD_CHUNK between
+  standalone pieces. Each piece must render alone: closed fences, finished
+  links and list items, no mid-sentence cut. The gateway also splits at
+  headings/paragraphs if you omit the marker.
 - Tool/status updates stream live as a status message (icon + optional
   blockquoted intermediate narration).
 - Do not assume interactive terminal UX (no keybinds, no full-screen TUI).
@@ -73,6 +76,9 @@ def wrap_user_prompt(
         lines.append(f"parent_channel_id: {parent_channel_id}")
     if guild_id is not None:
         lines.append(f"guild_id: {guild_id}")
+    lines.append(
+        "output: discord-md; DISCORD_CHUNK between messages if over 1800 chars"
+    )
     lines.append("</channel_context>")
     header = "\n".join(lines)
     body = user_text if user_text is not None else ""
