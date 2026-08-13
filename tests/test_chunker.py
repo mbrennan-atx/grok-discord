@@ -138,3 +138,63 @@ def test_list_items_split_between_items() -> None:
         # Each chunk should start on an item boundary, not mid-item.
         first = c.lstrip().splitlines()[0]
         assert first.startswith("- item")
+
+
+def test_fitting_fence_is_atomic_when_intro_overflows() -> None:
+    """A fence that fits in one message must not be close/reopened."""
+    intro = "Here is the snippet.\n\n"
+    fence = "```python\nprint('hello')\nprint('world')\n```"
+    assert len(intro) + len(fence) > 50
+    assert len(fence) <= 50
+    chunks = chunk_message(intro + fence, max_chars=50)
+    assert len(chunks) == 2
+    assert "```" not in chunks[0]
+    assert chunks[1] == fence
+    assert chunks[1].count("```") == 2
+
+
+def test_fitting_fence_stays_with_intro_when_both_fit() -> None:
+    text = "Intro.\n\n```js\nconst x = 1;\n```"
+    assert chunk_message(text, max_chars=200) == [text]
+
+
+def test_discord_chunk_inside_fence_is_ignored() -> None:
+    text = "```python\nprint(1)\nDISCORD_CHUNK\nprint(2)\n```"
+    chunks = chunk_message(text)
+    assert chunks == [text]
+
+
+def test_huge_fence_pieces_are_complete_never_empty() -> None:
+    body = "x = 1\n" * 80
+    text = "```python\n" + body + "```"
+    chunks = chunk_message(text, max_chars=200)
+    assert len(chunks) >= 2
+    for c in chunks:
+        assert c.startswith("```python")
+        assert c.rstrip().endswith("```")
+        assert c.count("```") == 2
+        inner = c[len("```python") :].strip().removesuffix("```").strip()
+        assert inner, f"empty fence piece: {c!r}"
+
+
+def test_huge_fence_does_not_leave_stray_closer() -> None:
+    # Closer lands just past a 200-char window — old closer/reopen emitted
+    # ```python\n``` then a stray ``` that swallowed the outro.
+    line = "x = 1\n"
+    n = 25  # 6*25=150 body + opener/closer ≈ 165, plus outro
+    text = "```python\n" + (line * n) + "```\n\noutro after"
+    chunks = chunk_message(text, max_chars=180)
+    joined = "\n".join(chunks)
+    assert joined.count("```") % 2 == 0
+    assert any("outro after" in c and c.count("```") == 0 for c in chunks) or any(
+        "outro after" in c for c in chunks
+    )
+    for c in chunks:
+        if c.strip() in {"```", "```python", "```python\n```"}:
+            raise AssertionError(f"empty/stray fence: {c!r}")
+
+
+def test_quad_fence_does_not_close_on_inner_triple() -> None:
+    text = "````md\nexample:\n```\ncode\n```\nmore\n````"
+    chunks = chunk_message(text, max_chars=2000)
+    assert chunks == [text]

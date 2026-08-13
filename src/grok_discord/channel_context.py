@@ -29,9 +29,10 @@ Implications:
 - Links in prose or bullets (clickable). Never bury URLs inside fences.
 - Final answers become Discord messages (2000-char cap). Prefer one
   message. If longer, put a line containing only DISCORD_CHUNK between
-  standalone pieces. Each piece must render alone: closed fences, finished
-  links and list items, no mid-sentence cut. The gateway also splits at
-  headings/paragraphs if you omit the marker.
+  standalone pieces. Never put DISCORD_CHUNK inside a code fence and never
+  split a fence yourself — the gateway keeps a fence in one message unless
+  that single fence exceeds 2000 chars. Each piece must render alone:
+  closed fences, finished links and list items, no mid-sentence cut.
 - Tool/status updates stream live as a status message (icon + optional
   blockquoted intermediate narration).
 - Do not assume interactive terminal UX (no keybinds, no full-screen TUI).

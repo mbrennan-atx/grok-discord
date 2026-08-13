@@ -180,7 +180,7 @@ DISCORD_THREAD_TAG: <tag name>
 
 The gateway renames/tags the thread, strips those lines from the visible answer, and records both in SQLite so it stops re-prompting. If the model omits a tag, a keyword heuristic picks one (default **Quick ask**). After three misses, fallbacks force a title + tag so the loop ends.
 
-Long answers may also emit a standalone `DISCORD_CHUNK` line between Discord messages. The gateway splits there first, then safety-splits any leftover piece at ~1950 chars on heading / fence / paragraph / list boundaries. The marker is never shown to the user.
+Long answers may also emit a standalone `DISCORD_CHUNK` line between Discord messages. Markers inside a fenced code block are ignored. A fence that fits in one message is never split; only a fence larger than ~1950 chars is close/reopened, and each piece is a complete fence (no empty ` ```lang ` / stray closer). Leftover prose is split on heading / paragraph / list boundaries. The marker is never shown to the user.
 
 `/new` clears stored title + tag (rename/tag re-prompt on the next message). Disable with `GROK_AUTO_RENAME_THREADS=0` / `GROK_AUTO_TAG_THREADS=0`.
 
