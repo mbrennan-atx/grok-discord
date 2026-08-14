@@ -27,9 +27,9 @@ _DEFAULT_RPC_TIMEOUT_S = 120.0
 
 # session/prompt: idle budget that resets on tool completion (and agent text).
 # Stuck mid-tool dies after this many quiet seconds. Override with
-# GROK_DISCORD_PROMPT_IDLE_TIMEOUT_SEC. Was a hard 600s wall (too long when
-# hung, too short for healthy multi-tool turns).
-_DEFAULT_PROMPT_IDLE_TIMEOUT_S = 180.0
+# GROK_DISCORD_PROMPT_IDLE_TIMEOUT_SEC. Long CI/build waits can legitimately
+# produce no ACP events for several minutes.
+_DEFAULT_PROMPT_IDLE_TIMEOUT_S = 900.0
 
 # Absolute ceiling for one prompt turn regardless of activity.
 # Override with GROK_DISCORD_PROMPT_HARD_MAX_SEC.
@@ -438,7 +438,7 @@ class AcpBroker:
     ) -> TurnResult:
         """Run one prompt turn; buffer answer text; invoke on_update for status.
 
-        ``session/prompt`` uses an **idle** timeout (default 120s), not a hard
+        ``session/prompt`` uses an **idle** timeout (default 15m), not a hard
         wall for the whole turn. The idle clock resets whenever a tool call
         completes (and when the agent streams message/thought chunks so a
         long final answer does not get killed). Synthetic heartbeats do not

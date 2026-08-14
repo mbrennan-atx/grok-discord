@@ -9,7 +9,7 @@ Discord thread  →  grok-discord  →  grok agent stdio (ACP)  →  ~/.grok
 ```
 
 - **Answer mode `finalize`** (default): tool/status updates stream live (icon line + blockquoted intermediate narrations); final assistant markdown is posted once per turn with intermediate lines quoted under `-# intermediate` (Discord-safe chunking). Unfenced GFM pipe tables are rewritten to labeled bullets (Discord does not render tables; fencing them as monospace is avoided). Long answers may insert a `DISCORD_CHUNK` line to force a message boundary; the gateway also splits at headings, closed fences, and paragraphs.
-- **Sessions**: SQLite maps `thread_id → acp_session_id`; Grok owns history under `~/.grok/sessions/`.
+- **Sessions**: SQLite maps `thread_id → acp_session_id`; Grok owns history under `~/.grok/sessions/`. Long turns retain a two-hour hard ceiling and use a 15-minute no-agent-event idle timeout by default (`GROK_DISCORD_PROMPT_IDLE_TIMEOUT_SEC`). Discord status heartbeats continue every 15 seconds during quiet CI/build waits.
 - **MCP / skills / auth**: entirely Grok’s (`~/.grok/config.toml`, credentials). This process does not re-host MCP. Chat turns already use MCP tools through the ACP agent. `/mcps` runs `grok mcp doctor` for a health inventory.
 
 ## Prerequisites
