@@ -131,6 +131,8 @@ def parse_session_update(params: dict[str, Any]) -> SessionUpdate:
         if usage_size is not None:
             usage_size = int(usage_size)
 
+    model_id = _model_id_from_payload(update) or _model_id_from_payload(params)
+
     return SessionUpdate(
         session_id=session_id,
         kind=kind,
@@ -143,7 +145,18 @@ def parse_session_update(params: dict[str, Any]) -> SessionUpdate:
         tool_status=update.get("status"),
         usage_used=usage_used,
         usage_size=usage_size,
+        model_id=model_id,
     )
+
+
+def _model_id_from_payload(payload: dict[str, Any]) -> str | None:
+    meta = payload.get("_meta")
+    if not isinstance(meta, dict):
+        return None
+    mid = meta.get("modelId") or meta.get("model_id")
+    if isinstance(mid, str) and mid.strip():
+        return mid.strip()
+    return None
 
 
 class AcpBroker:
@@ -454,6 +467,7 @@ class AcpBroker:
             tool_titles: list[str] = []
             usage_used: int | None = None
             usage_size: int | None = None
+            model_id: str | None = None
 
             loop = asyncio.get_running_loop()
             turn_started = loop.time()
@@ -545,6 +559,9 @@ class AcpBroker:
                         usage_used = item.usage_used
                         usage_size = item.usage_size
 
+                    if item.model_id:
+                        model_id = item.model_id
+
                     if on_update is not None:
                         await on_update(item)
                         last_heartbeat = loop.time()
@@ -575,6 +592,7 @@ class AcpBroker:
                 tool_titles=tool_titles,
                 usage_used=usage_used,
                 usage_size=usage_size,
+                model_id=model_id,
             )
 
     async def _write(self, msg: dict[str, Any]) -> None:

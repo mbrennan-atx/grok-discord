@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
+from urllib.parse import quote
 
 import pytest
 from fake_agent import spawn_fake_agent_process
 
 from grok_discord.acp.broker import AcpBroker, AcpError
-from grok_discord.session_service import SessionService
+from grok_discord.commands.models_catalog import ModelCatalog, ModelInfo
+from grok_discord.session_service import SessionService, discover_session_model
 from grok_discord.store import ThreadStore
 
 
@@ -48,3 +52,139 @@ async def test_switch_model_unknown_raises_and_does_not_persist(
     record = await service.store.get(thread_id)
     assert record is not None
     assert record.model is None
+
+
+@pytest.mark.asyncio
+async def test_ensure_session_pins_configured_default(tmp_path: Path) -> None:
+    broker = AcpBroker(process_factory=spawn_fake_agent_process)
+    store = ThreadStore(tmp_path / "t.db")
+    await store.open()
+    svc = SessionService(
+        broker, store, default_cwd=tmp_path, default_model="grok-4.6"
+    )
+    try:
+        await svc.ensure_session(1)
+        record = await store.get(1)
+        assert record is not None
+        assert record.model == "grok-4.6"
+    finally:
+        await broker.stop()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_ensure_session_pins_catalog_default_when_unconfigured(
+    tmp_path: Path,
+) -> None:
+    broker = AcpBroker(process_factory=spawn_fake_agent_process)
+    store = ThreadStore(tmp_path / "t.db")
+    await store.open()
+    svc = SessionService(
+        broker, store, default_cwd=tmp_path, grok_command="grok"
+    )
+    catalog = ModelCatalog(
+        default_id="grok-4.6",
+        models=[ModelInfo(id="grok-4.6", is_default=True)],
+        raw="",
+        fetched_at=0.0,
+    )
+    try:
+        with patch(
+            "grok_discord.session_service.fetch_catalog",
+            new=AsyncMock(return_value=catalog),
+        ):
+            await svc.ensure_session(2)
+        record = await store.get(2)
+        assert record is not None
+        assert record.model == "grok-4.6"
+    finally:
+        await broker.stop()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_reapplies_stored_model(service: SessionService) -> None:
+    thread_id = 50
+    await service.ensure_session(thread_id)
+    await service.switch_model(thread_id, "hub-gpt-5.6-sol")
+    calls: list[str] = []
+    orig = service.broker.set_model
+
+    async def wrap(session_id: str, model_id: str, **kwargs):
+        calls.append(model_id)
+        return await orig(session_id, model_id, **kwargs)
+
+    service.broker.set_model = wrap  # type: ignore[method-assign]
+    service._pinned.clear()
+    await service.ensure_session(thread_id)
+    assert "hub-gpt-5.6-sol" in calls
+    record = await service.store.get(thread_id)
+    assert record is not None
+    assert record.model == "hub-gpt-5.6-sol"
+
+
+@pytest.mark.asyncio
+async def test_resume_discovers_live_model_when_store_blank(
+    tmp_path: Path,
+) -> None:
+    cwd = tmp_path / "vault"
+    cwd.mkdir()
+    broker = AcpBroker(process_factory=spawn_fake_agent_process)
+    store = ThreadStore(tmp_path / "t.db")
+    await store.open()
+    grok_home = tmp_path / "grok-home"
+    svc = SessionService(
+        broker, store, default_cwd=cwd, grok_home=grok_home
+    )
+    try:
+        sid = await svc.ensure_session(3, cwd=cwd)
+        record = await store.get(3)
+        assert record is not None
+        assert record.model is None
+
+        summary_dir = grok_home / "sessions" / quote(str(cwd.resolve()), safe="") / sid
+        summary_dir.mkdir(parents=True)
+        (summary_dir / "summary.json").write_text(
+            json.dumps({"current_model_id": "gpt-5.6-sol"}),
+            encoding="utf-8",
+        )
+        svc._pinned.clear()
+        await svc.ensure_session(3)
+        record = await store.get(3)
+        assert record is not None
+        assert record.model == "gpt-5.6-sol"
+        st = await svc.status(3)
+        assert st["model"] == "gpt-5.6-sol"
+    finally:
+        await broker.stop()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_new_session_keeps_previous_model(service: SessionService) -> None:
+    thread_id = 51
+    await service.ensure_session(thread_id)
+    await service.switch_model(thread_id, "hub-claude-opus-5", effort="high")
+    old = await service.store.get(thread_id)
+    assert old is not None
+    new_sid = await service.new_session(thread_id)
+    assert new_sid != old.session_id
+    record = await service.store.get(thread_id)
+    assert record is not None
+    assert record.model == "hub-claude-opus-5"
+    assert record.effort == "high"
+
+
+def test_discover_session_model_reads_summary(tmp_path: Path) -> None:
+    cwd = tmp_path / "proj"
+    cwd.mkdir()
+    sid = "01a000aa-2b55-73e3-b3a3-5e3d46d1dc05"
+    dest = tmp_path / "sessions" / quote(str(cwd), safe="") / sid
+    dest.mkdir(parents=True)
+    (dest / "summary.json").write_text(
+        json.dumps({"current_model_id": "gpt-5.6-sol"}), encoding="utf-8"
+    )
+    assert (
+        discover_session_model(sid, cwd, grok_home=tmp_path) == "gpt-5.6-sol"
+    )
+    assert discover_session_model("missing", cwd, grok_home=tmp_path) is None

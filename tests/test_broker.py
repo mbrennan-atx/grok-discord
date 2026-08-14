@@ -7,7 +7,7 @@ import asyncio
 import pytest
 from fake_agent import spawn_fake_agent_process
 
-from grok_discord.acp.broker import AcpBroker, AcpError
+from grok_discord.acp.broker import AcpBroker, AcpError, parse_session_update
 
 
 @pytest.fixture
@@ -54,6 +54,21 @@ async def test_two_sessions_isolated(broker: AcpBroker) -> None:
     assert "alpha" in ra.answer_text
     assert "beta" in rb.answer_text
     assert "beta" not in ra.answer_text
+
+
+def test_parse_session_update_model_id() -> None:
+    upd = parse_session_update(
+        {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "user_message_chunk",
+                "content": {"type": "text", "text": "hi"},
+                "_meta": {"modelId": "gpt-5.6-sol"},
+            },
+        }
+    )
+    assert upd.model_id == "gpt-5.6-sol"
+    assert upd.kind == "user_message_chunk"
 
 
 @pytest.mark.asyncio

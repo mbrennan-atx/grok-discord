@@ -3,17 +3,69 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from urllib.parse import quote
 
 from grok_discord.acp import AcpBroker, AcpError, SessionUpdate, TurnResult
 from grok_discord.channel_context import session_meta_rules
+from grok_discord.commands.models_catalog import fetch_catalog
 from grok_discord.store import ThreadStore
 
 logger = logging.getLogger(__name__)
 
 UpdateCallback = Callable[[SessionUpdate], Awaitable[None]]
+
+_FALLBACK_DEFAULT_MODEL = "grok-4.6"
+
+
+def grok_home_dir(override: Path | None = None) -> Path:
+    if override is not None:
+        return override
+    raw = os.environ.get("GROK_HOME", "").strip()
+    return Path(raw).expanduser() if raw else Path.home() / ".grok"
+
+
+def discover_session_model(
+    session_id: str,
+    cwd: Path,
+    *,
+    grok_home: Path | None = None,
+) -> str | None:
+    """Read ``current_model_id`` from the on-disk Grok session summary.
+
+    Discord's sqlite store only learns a model after ``/model``. The live ACP
+    session can be on something else (process default, prior switch the store
+    never recorded). ``summary.json`` is the agent's own record.
+    """
+    home = grok_home_dir(grok_home)
+    seen: set[str] = set()
+    candidates: list[Path] = [cwd]
+    try:
+        resolved = cwd.expanduser().resolve()
+        candidates.append(resolved)
+    except OSError:
+        pass
+    for candidate in candidates:
+        key = str(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        path = home / "sessions" / quote(key, safe="") / session_id / "summary.json"
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            logger.debug("could not read session summary %s", path, exc_info=True)
+            continue
+        mid = data.get("current_model_id")
+        if isinstance(mid, str) and mid.strip():
+            return mid.strip()
+    return None
 
 
 class SessionService:
@@ -24,6 +76,8 @@ class SessionService:
         *,
         default_cwd: Path,
         default_model: str | None = None,
+        grok_command: str | None = None,
+        grok_home: Path | None = None,
         max_parallel_turns: int = 4,
         inject_channel_context: bool = True,
     ) -> None:
@@ -31,9 +85,13 @@ class SessionService:
         self.store = store
         self.default_cwd = default_cwd
         self.default_model = default_model
+        self.grok_command = grok_command
+        self.grok_home = grok_home
         self.inject_channel_context = inject_channel_context
         self._global_sem = asyncio.Semaphore(max_parallel_turns)
         self._busy: set[int] = set()
+        # Threads whose live ACP model has been synced this agent process.
+        self._pinned: set[int] = set()
 
     def is_busy(self, thread_id: int) -> bool:
         return thread_id in self._busy
@@ -50,16 +108,9 @@ class SessionService:
         work_cwd = work_cwd.expanduser().resolve()
 
         if record is None:
-            session_id = await self.broker.session_new(
-                work_cwd, meta=self._new_session_meta()
+            return await self._create_and_pin(
+                thread_id, work_cwd, model=None, effort=None
             )
-            await self.store.save(
-                thread_id,
-                session_id,
-                str(work_cwd),
-                model=self.default_model,
-            )
-            return session_id
 
         # Prefer resume; fall back to load; last resort new session
         caps = self.broker.capabilities
@@ -71,7 +122,6 @@ class SessionService:
             else:
                 # Agent still has in-memory session if process never died
                 pass
-            return record.session_id
         except AcpError as exc:
             logger.warning(
                 "Resume/load failed for thread %s session %s: %s — creating new",
@@ -79,16 +129,22 @@ class SessionService:
                 record.session_id,
                 exc,
             )
-            session_id = await self.broker.session_new(
-                work_cwd, meta=self._new_session_meta()
-            )
-            await self.store.save(
+            self._pinned.discard(thread_id)
+            return await self._create_and_pin(
                 thread_id,
-                session_id,
-                str(work_cwd),
-                model=self.default_model,
+                work_cwd,
+                model=record.model,
+                effort=record.effort,
             )
-            return session_id
+
+        await self._sync_live_model(
+            thread_id,
+            record.session_id,
+            work_cwd,
+            stored_model=record.model,
+            stored_effort=record.effort,
+        )
+        return record.session_id
 
     async def run_turn(
         self,
@@ -104,9 +160,17 @@ class SessionService:
             self._busy.add(thread_id)
             try:
                 session_id = await self.ensure_session(thread_id)
-                return await self.broker.prompt_turn(
+                result = await self.broker.prompt_turn(
                     session_id, prompt, on_update=on_update
                 )
+                if result.model_id:
+                    record = await self.store.get(thread_id)
+                    cwd = record.cwd if record else str(self.default_cwd)
+                    if record is None or record.model != result.model_id:
+                        await self.store.save(
+                            thread_id, session_id, cwd, model=result.model_id
+                        )
+                return result
             finally:
                 self._busy.discard(thread_id)
 
@@ -132,6 +196,7 @@ class SessionService:
         await self.store.save(
             thread_id, session_id, cwd, model=resolved, effort=effort
         )
+        self._pinned.add(thread_id)
         return resolved
 
     async def set_effort(self, thread_id: int, effort: str) -> tuple[str, str]:
@@ -155,6 +220,7 @@ class SessionService:
         await self.store.save(
             thread_id, session_id, cwd, model=resolved, effort=effort
         )
+        self._pinned.add(thread_id)
         return resolved, effort
 
     async def cancel(self, thread_id: int) -> bool:
@@ -178,25 +244,147 @@ class SessionService:
                 pass
             await self.broker.session_close(record.session_id)
 
+        previous_model = record.model if record else None
+        previous_effort = record.effort if record else None
+        self._pinned.discard(thread_id)
+        return await self._create_and_pin(
+            thread_id,
+            work_cwd,
+            model=previous_model,
+            effort=previous_effort,
+        )
+
+    async def status(self, thread_id: int) -> dict[str, object]:
+        record = await self.store.get(thread_id)
+        model = (record.model if record else None) or self.default_model
+        if record is not None and not record.model:
+            live = discover_session_model(
+                record.session_id, Path(record.cwd), grok_home=self.grok_home
+            )
+            if live:
+                model = live
+        return {
+            "thread_id": thread_id,
+            "session_id": record.session_id if record else None,
+            "cwd": record.cwd if record else str(self.default_cwd),
+            "model": model,
+            "effort": record.effort if record else None,
+            "busy": thread_id in self._busy,
+            "agent_running": self.broker.is_running,
+        }
+
+    async def _create_and_pin(
+        self,
+        thread_id: int,
+        work_cwd: Path,
+        *,
+        model: str | None,
+        effort: str | None,
+    ) -> str:
         session_id = await self.broker.session_new(
             work_cwd, meta=self._new_session_meta()
+        )
+        pinned = await self._pin_or_discover(
+            session_id,
+            work_cwd,
+            stored_model=model,
+            stored_effort=effort,
+            is_new=True,
         )
         await self.store.save(
             thread_id,
             session_id,
             str(work_cwd),
-            model=self.default_model,
+            model=pinned,
+            effort=effort,
         )
+        self._pinned.add(thread_id)
         return session_id
 
-    async def status(self, thread_id: int) -> dict[str, object]:
-        record = await self.store.get(thread_id)
-        return {
-            "thread_id": thread_id,
-            "session_id": record.session_id if record else None,
-            "cwd": record.cwd if record else str(self.default_cwd),
-            "model": (record.model if record else None) or self.default_model,
-            "effort": record.effort if record else None,
-            "busy": thread_id in self._busy,
-            "agent_running": self.broker.is_running,
-        }
+    async def _sync_live_model(
+        self,
+        thread_id: int,
+        session_id: str,
+        work_cwd: Path,
+        *,
+        stored_model: str | None,
+        stored_effort: str | None,
+    ) -> None:
+        if thread_id in self._pinned:
+            return
+        pinned = await self._pin_or_discover(
+            session_id,
+            work_cwd,
+            stored_model=stored_model,
+            stored_effort=stored_effort,
+            is_new=False,
+        )
+        if pinned and pinned != stored_model:
+            await self.store.save(
+                thread_id, session_id, str(work_cwd), model=pinned
+            )
+        self._pinned.add(thread_id)
+
+    async def _pin_or_discover(
+        self,
+        session_id: str,
+        work_cwd: Path,
+        *,
+        stored_model: str | None,
+        stored_effort: str | None,
+        is_new: bool,
+    ) -> str | None:
+        """Make sqlite match the live ACP model.
+
+        New sessions: ``session/set_model`` to the stored id, else the configured
+        / catalog default. Resume with a stored id: re-apply it (agent restart
+        otherwise keeps whatever the process default is). Resume with no stored
+        id: read the agent's ``summary.json`` so the Discord stamp is honest.
+        """
+        if stored_model:
+            try:
+                return await self.broker.set_model(
+                    session_id, stored_model, effort=stored_effort
+                )
+            except AcpError as exc:
+                logger.warning(
+                    "set_model(%s) failed session=%s: %s",
+                    stored_model,
+                    session_id,
+                    exc,
+                )
+
+        if not is_new:
+            live = discover_session_model(
+                session_id, work_cwd, grok_home=self.grok_home
+            )
+            if live:
+                return live
+            return stored_model
+
+        desired = await self._resolve_default_model()
+        if desired:
+            try:
+                return await self.broker.set_model(
+                    session_id, desired, effort=stored_effort
+                )
+            except AcpError as exc:
+                logger.warning(
+                    "pin default model %s failed session=%s: %s",
+                    desired,
+                    session_id,
+                    exc,
+                )
+        return stored_model
+
+    async def _resolve_default_model(self) -> str | None:
+        if self.default_model:
+            return self.default_model
+        if not self.grok_command:
+            return None
+        try:
+            catalog = await fetch_catalog(self.grok_command)
+        except Exception:
+            logger.debug("catalog lookup for default model failed", exc_info=True)
+            return _FALLBACK_DEFAULT_MODEL
+        return catalog.default_id or _FALLBACK_DEFAULT_MODEL

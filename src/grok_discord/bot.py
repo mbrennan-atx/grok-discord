@@ -637,6 +637,13 @@ class GrokDiscordBot(commands.Bot):
                     + prompt
                 )
 
+        # Sync sqlite to the live ACP model before stamping. Otherwise the
+        # catalog default (grok-4.6) is printed while the session runs
+        # something else (seen: gpt-5.6-sol).
+        try:
+            await self.sessions.ensure_session(thread.id)
+        except Exception:
+            logger.debug("ensure_session before model stamp failed", exc_info=True)
         model_id = await self._model_for_thread(thread.id)
         model_label = pretty_model_name(model_id)
         model_stamp = format_model_stamp(model_id, label=model_label)
@@ -1166,8 +1173,8 @@ class GrokDiscordBot(commands.Bot):
     async def _model_for_thread(self, thread_id: int) -> str:
         """Resolve the model id that will answer this turn.
 
-        Prefer the thread store (post ``/model`` switch), then ``GROK_MODEL``,
-        then the CLI catalog default, then a hard-coded last resort.
+        Prefer the thread store after ``ensure_session`` has synced it to the
+        live ACP session, then ``GROK_MODEL``, then the CLI catalog default.
         """
         try:
             st = await self.sessions.status(thread_id)

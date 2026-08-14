@@ -38,6 +38,7 @@ class SessionUpdate:
     tool_status: str | None = None
     usage_used: int | None = None
     usage_size: int | None = None
+    model_id: str | None = None
 
 
 @dataclass
@@ -49,3 +50,4 @@ class TurnResult:
     tool_titles: list[str] = field(default_factory=list)
     usage_used: int | None = None
     usage_size: int | None = None
+    model_id: str | None = None

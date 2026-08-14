@@ -47,6 +47,7 @@ async def _amain() -> None:
         store,
         default_cwd=config.grok_cwd,
         default_model=config.grok_model,
+        grok_command=config.grok_command,
         max_parallel_turns=config.max_parallel_turns,
         inject_channel_context=config.inject_channel_context,
     )
