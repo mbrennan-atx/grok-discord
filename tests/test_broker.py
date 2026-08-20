@@ -7,7 +7,12 @@ import asyncio
 import pytest
 from fake_agent import spawn_fake_agent_process
 
-from grok_discord.acp.broker import AcpBroker, AcpError, parse_session_update
+from grok_discord.acp.broker import (
+    AcpBroker,
+    AcpError,
+    _format_rpc_error,
+    parse_session_update,
+)
 
 
 @pytest.fixture
@@ -266,3 +271,22 @@ async def test_prompt_idle_resets_on_tool_complete() -> None:
         assert result.tool_titles == ["tool-0", "tool-1"]
     finally:
         await b.stop()
+
+
+def test_rpc_error_keeps_agent_data_detail() -> None:
+    """Bare `Invalid params` hid the agent's actual explanation."""
+    msg = _format_rpc_error(
+        {
+            "code": -32602,
+            "message": "Invalid params",
+            "data": "This session's conversation history is incompatible with "
+            "the current model. Please start a new session.",
+        }
+    )
+    assert msg.startswith("Invalid params: ")
+    assert "incompatible with the current model" in msg
+
+
+def test_rpc_error_without_data_is_unchanged() -> None:
+    assert _format_rpc_error({"code": -1, "message": "Rate limited"}) == "Rate limited"
+    assert _format_rpc_error("boom") == "boom"

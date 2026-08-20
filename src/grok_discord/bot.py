@@ -1105,7 +1105,7 @@ class GrokDiscordBot(commands.Bot):
             )
 
         try:
-            resolved = await self.sessions.switch_model(
+            switch = await self.sessions.switch_model(
                 thread_id, model_id, effort=effort
             )
         except AcpError as exc:
@@ -1116,9 +1116,22 @@ class GrokDiscordBot(commands.Bot):
                 exc,
             )
             return f"❌ Could not switch to `{model_id}`: {exc}"
+        line = f"✅ Switched to `{switch.model_id}`"
         if effort:
-            return f"✅ Switched to `{resolved}` · effort `{effort}`."
-        return f"✅ Switched to `{resolved}`."
+            line += f" · effort `{effort}`"
+        line += "."
+        if switch.compaction == "compacted":
+            line += (
+                "\nCompacted this thread's history first — Grok rejects "
+                "another provider's reasoning blocks on replay."
+            )
+        elif switch.compaction == "failed":
+            line += (
+                "\n⚠️ Could not compact this thread's history first. If the "
+                "next turn fails with `Invalid params`, run `/compact` or "
+                "`/new`."
+            )
+        return line
 
     async def _set_effort(self, thread_id: int, level: str) -> str:
         """Show or set reasoning effort for this thread (gateway-owned RPC)."""

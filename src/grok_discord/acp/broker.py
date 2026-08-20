@@ -65,6 +65,22 @@ class AcpError(RuntimeError):
         self.data = data
 
 
+def _format_rpc_error(err: Any) -> str:
+    """Human-readable text for a JSON-RPC error object.
+
+    The agent puts the useful part in ``data`` (e.g. ``Invalid params`` +
+    "This session's conversation history is incompatible with the current
+    model"), so keep it instead of surfacing the bare ``message``.
+    """
+    if not isinstance(err, dict):
+        return str(err)
+    message = str(err.get("message", err))
+    data = err.get("data")
+    if isinstance(data, str) and data.strip() and data.strip() != message:
+        return f"{message}: {data.strip()}"
+    return message
+
+
 def _pick_allow_option(params: dict[str, Any]) -> str:
     """Choose an allow optionId from a permission request (prefer always)."""
     options = params.get("options") if isinstance(params.get("options"), list) else []
@@ -638,7 +654,7 @@ class AcpBroker:
                 return
             if "error" in msg:
                 err = msg["error"]
-                message = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+                message = _format_rpc_error(err)
                 fut.set_exception(AcpError(message, data=err))
             else:
                 fut.set_result(msg.get("result"))

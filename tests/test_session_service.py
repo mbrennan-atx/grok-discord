@@ -31,8 +31,9 @@ async def service(tmp_path: Path):
 async def test_switch_model_updates_store(service: SessionService) -> None:
     thread_id = 42
     await service.ensure_session(thread_id)
-    resolved = await service.switch_model(thread_id, "hub-claude-5-sonnet")
-    assert resolved == "hub-claude-5-sonnet"
+    switch = await service.switch_model(thread_id, "hub-claude-5-sonnet")
+    assert switch.model_id == "hub-claude-5-sonnet"
+    assert switch.compaction == "not_needed"
 
     record = await service.store.get(thread_id)
     assert record is not None

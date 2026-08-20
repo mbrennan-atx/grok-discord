@@ -7,7 +7,9 @@ import json
 import logging
 import os
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote
 
 from grok_discord.acp import AcpBroker, AcpError, SessionUpdate, TurnResult
@@ -20,6 +22,46 @@ logger = logging.getLogger(__name__)
 UpdateCallback = Callable[[SessionUpdate], Awaitable[None]]
 
 _FALLBACK_DEFAULT_MODEL = "grok-4.6"
+
+COMPACT_PROMPT = "/compact"
+
+CompactionOutcome = Literal["not_needed", "compacted", "failed"]
+
+
+@dataclass(frozen=True)
+class ModelSwitch:
+    """Result of ``SessionService.switch_model``."""
+
+    model_id: str
+    compaction: CompactionOutcome = "not_needed"
+
+
+def model_family(model_id: str | None) -> str | None:
+    """Provider family for a model id, ignoring the ``hub-`` gateway prefix.
+
+    ``hub-claude-opus-5`` and ``claude-opus-5`` (the id the agent resolves to,
+    and what sqlite stores) both map to ``claude``.
+    """
+    mid = (model_id or "").strip().lower()
+    if not mid:
+        return None
+    if mid.startswith("hub-"):
+        mid = mid[4:]
+    head = mid.split("-", 1)[0]
+    return head or None
+
+
+def needs_history_compaction(previous: str | None, target: str) -> bool:
+    """True when switching this session to Grok needs a compaction first.
+
+    Only non-Grok → Grok breaks: the xAI API rejects replayed history that
+    carries another provider's signed reasoning items. Grok → Anthropic is
+    fine, and so is any same-family switch.
+    """
+    prev_family = model_family(previous)
+    if prev_family is None:
+        return False
+    return model_family(target) == "grok" and prev_family != "grok"
 
 
 def grok_home_dir(override: Path | None = None) -> Path:
@@ -180,14 +222,22 @@ class SessionService:
         model_id: str,
         *,
         effort: str | None = None,
-    ) -> str:
+    ) -> ModelSwitch:
         """Switch this thread's live ACP session to ``model_id``.
 
         Optional ``effort`` is applied in the same ``session/set_model`` RPC
         (CLI-equivalent of ``/model <id> <effort>``). Persists model (and
         effort when set) on the thread store.
+
+        Switching a session that already holds non-Grok history to a Grok
+        model compacts the history first — see ``_compact_history``.
         """
         session_id = await self.ensure_session(thread_id)
+        record = await self.store.get(thread_id)
+        previous = record.model if record else None
+        compaction: CompactionOutcome = "not_needed"
+        if needs_history_compaction(previous, model_id):
+            compaction = await self._compact_history(session_id)
         resolved = await self.broker.set_model(
             session_id, model_id, effort=effort
         )
@@ -197,7 +247,29 @@ class SessionService:
             thread_id, session_id, cwd, model=resolved, effort=effort
         )
         self._pinned.add(thread_id)
-        return resolved
+        return ModelSwitch(model_id=resolved, compaction=compaction)
+
+    async def _compact_history(self, session_id: str) -> CompactionOutcome:
+        """Compact the session before a cross-provider switch to a Grok model.
+
+        The agent replays the whole conversation to the new provider on the
+        next prompt. xAI rejects Anthropic-signed ``reasoning`` items with
+        ``-32602 Invalid params`` ("conversation history is incompatible with
+        the current model"), so the switch looks fine and the *next* turn
+        dies. Compaction rewrites the history without those items.
+
+        Editing the on-disk ``chat_history.jsonl`` is not an option: a running
+        agent serves its in-memory copy, ``session/resume`` does not reload,
+        and ``session/close`` on a live session does not answer.
+        """
+        try:
+            await self.broker.prompt_turn(session_id, COMPACT_PROMPT)
+        except AcpError as exc:
+            logger.warning(
+                "pre-switch compaction failed session=%s: %s", session_id, exc
+            )
+            return "failed"
+        return "compacted"
 
     async def set_effort(self, thread_id: int, effort: str) -> tuple[str, str]:
         """Set reasoning effort on the current model for this thread.
