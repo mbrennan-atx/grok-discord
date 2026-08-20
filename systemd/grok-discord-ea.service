@@ -1,0 +1,27 @@
+
+[Unit]
+Description=Grok Discord EA gateway (ACP)
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=mbrennan
+WorkingDirectory=/home/mbrennan/workspace/devx/grok-discord
+EnvironmentFile=/home/mbrennan/workspace/devx/grok-discord/.env.ea
+Environment=PATH=/home/mbrennan/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/mbrennan/workspace/devx/grok-discord/.venv/bin/grok-discord
+Restart=always
+RestartSec=2
+TimeoutStopSec=20
+KillMode=mixed
+KillSignal=SIGTERM
+StandardOutput=journal
+StandardError=journal
+
+ProtectSystem=strict
+ReadWritePaths=/home/mbrennan /tmp /var/tmp
+
+[Install]
+WantedBy=multi-user.target
