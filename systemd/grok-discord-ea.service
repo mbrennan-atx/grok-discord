@@ -10,6 +10,7 @@ Type=simple
 User=mbrennan
 WorkingDirectory=/home/mbrennan/workspace/devx/grok-discord
 EnvironmentFile=/home/mbrennan/workspace/devx/grok-discord/.env.ea
+Environment=GROK_HOME=/home/mbrennan/.grok-ea
 Environment=PATH=/home/mbrennan/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/home/mbrennan/workspace/devx/grok-discord/.venv/bin/grok-discord
 Restart=always
