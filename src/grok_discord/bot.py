@@ -27,10 +27,16 @@ from grok_discord.commands.effort import (
     parse_model_and_effort,
 )
 from grok_discord.commands.mcp_status import mcp_doctor_report
+from grok_discord.commands.model_set import (
+    ModelSetDirective,
+    extract_model_set_directive,
+    parse_model_set_payload,
+)
 from grok_discord.commands.models_catalog import (
     fetch_catalog,
     filter_for_autocomplete,
     format_catalog,
+    resolve_model_id,
 )
 from grok_discord.commands.pending_restart import (
     consume_pending,
@@ -64,6 +70,13 @@ logger = logging.getLogger(__name__)
 
 _TEXT_CMD_RE = re.compile(r"^/([a-zA-Z][\w-]*)(?:\s+(.*))?$", re.DOTALL)
 _MODEL_SCOPES = ("thread", "channel", "harness")
+_SWITCH_MODEL_ID_RE = re.compile(r"model to `([^`]+)`")
+
+
+def _directive_model_label(switch_msg: str, directive: ModelSetDirective) -> str:
+    match = _SWITCH_MODEL_ID_RE.search(switch_msg or "")
+    name = match.group(1) if match else directive.query
+    return f"`{name}`"
 
 
 class GrokDiscordBot(commands.Bot):
@@ -811,14 +824,17 @@ class GrokDiscordBot(commands.Bot):
             answer = f"{model_stamp}\n\n{answer}"
         # Always strip control lines, even when we're not actively asking for
         # them this turn — models can keep emitting DISCORD_THREAD_RENAME /
-        # DISCORD_THREAD_TAG out of habit from earlier turns in the same
-        # session, and those must never leak into what the user sees.
+        # DISCORD_THREAD_TAG / DISCORD_MODEL_SET out of habit from earlier
+        # turns in the same session, and those must never leak into what
+        # the user sees.
         new_title: str | None = None
         new_tag: str | None = None
+        model_dir: ModelSetDirective | None = None
         if answer:
             answer, new_title, new_tag = extract_thread_directives(
                 answer, available_tags=available_tags or None
             )
+            answer, model_dir = extract_model_set_directive(answer)
 
         if ask_meta:
             applied_title: str | None = None
@@ -886,8 +902,22 @@ class GrokDiscordBot(commands.Bot):
                 done_body, applied_title=applied_title, applied_tag=applied_tag
             )
             if meta:
+                done_body = meta
                 try:
-                    await status_msg.edit(content=_with_model_stamp(meta)[:1900])
+                    await status_msg.edit(content=_with_model_stamp(done_body)[:1900])
+                except discord.HTTPException:
+                    pass
+
+        switch_msg: str | None = None
+        if model_dir is not None:
+            switch_msg = await self._apply_chat_model_set(thread, model_dir)
+            if switch_msg.startswith("✅"):
+                done_body = (
+                    f"{done_body} · model → {model_dir.scope} "
+                    f"{_directive_model_label(switch_msg, model_dir)}"
+                )
+                try:
+                    await status_msg.edit(content=_with_model_stamp(done_body)[:1900])
                 except discord.HTTPException:
                     pass
 
@@ -897,11 +927,17 @@ class GrokDiscordBot(commands.Bot):
                 if result.stop_reason == "cancelled"
                 else "_No text response._"
             )
+            if switch_msg and switch_msg.startswith("✅"):
+                empty = switch_msg
             await thread.send(_with_model_stamp(empty)[:1900])
+            if switch_msg and switch_msg.startswith("❌"):
+                await thread.send(switch_msg[:1900])
             return
 
         for chunk in chunk_message(answer):
             await thread.send(chunk)
+        if switch_msg and switch_msg.startswith("❌"):
+            await thread.send(switch_msg[:1900])
 
     # ── Slash handlers ────────────────────────────────────────────
 
@@ -1098,13 +1134,10 @@ class GrokDiscordBot(commands.Bot):
 
     @staticmethod
     def _parse_model_scope(arg: str) -> tuple[str, str | None, str]:
-        text = (arg or "").strip()
-        scope = "thread"
-        parts = text.split()
-        if parts and parts[-1].lower() in _MODEL_SCOPES:
-            scope = parts.pop().lower()
-        model_id, effort = parse_model_and_effort(" ".join(parts))
-        return model_id, effort, scope
+        parsed = parse_model_set_payload(arg)
+        if parsed is None:
+            return "", None, "thread"
+        return parsed.query, parsed.effort, parsed.scope
 
     async def _reply_effort_command(
         self,
@@ -1137,10 +1170,21 @@ class GrokDiscordBot(commands.Bot):
             catalog = None
 
         if catalog is not None and catalog.models and model_id not in catalog.ids:
-            return (
-                f"❌ Unknown model `{model_id}`. Run `/model` with no id to list "
-                "valid ids."
-            )
+            resolved, candidates = resolve_model_id(catalog, model_id)
+            if resolved:
+                model_id = resolved
+            elif candidates:
+                listed = ", ".join(f"`{c}`" for c in candidates[:8])
+                extra = " …" if len(candidates) > 8 else ""
+                return (
+                    f"❌ `{model_id}` matches more than one model: {listed}{extra}. "
+                    "Name one id."
+                )
+            else:
+                return (
+                    f"❌ Unknown model `{model_id}`. Run `/model` with no id to list "
+                    "valid ids."
+                )
 
         if effort is not None and effort not in EFFORT_LEVEL_SET:
             return (
@@ -1156,6 +1200,8 @@ class GrokDiscordBot(commands.Bot):
                 scope=scope,
                 channel_id=channel_id,
             )
+        except ValueError as exc:
+            return f"❌ {exc}"
         except AcpError as exc:
             logger.warning(
                 "session/set_model failed for %s effort=%s: %s",
@@ -1184,6 +1230,18 @@ class GrokDiscordBot(commands.Bot):
                 "`/new`."
             )
         return line
+
+    async def _apply_chat_model_set(
+        self, thread: discord.Thread, directive: ModelSetDirective
+    ) -> str:
+        """Apply a chat-emitted ``DISCORD_MODEL_SET`` after the current turn."""
+        return await self._switch_model(
+            thread.id,
+            directive.query,
+            effort=directive.effort,
+            scope=directive.scope,
+            channel_id=thread.parent_id,
+        )
 
     async def _set_effort(self, thread_id: int, level: str) -> str:
         """Show or set reasoning effort for this thread (gateway-owned RPC)."""

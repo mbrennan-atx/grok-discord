@@ -118,7 +118,8 @@ def help_text(*, home_channel_ids: frozenset[int]) -> str:
         "• `/restart` — restart this gateway (systemd)",
         "• `/mcps [name]` — MCP server health (via `grok mcp doctor`)",
         "• `/model [id] [effort] [scope]` — list models, or set the thread, "
-        "channel, or harness default model",
+        "channel, or harness default model. Asking in chat also works "
+        "(agent emits `DISCORD_MODEL_SET:`)",
         "• `/effort [level]` — show or set reasoning effort on current model",
         "• `/help` — this message",
         "",

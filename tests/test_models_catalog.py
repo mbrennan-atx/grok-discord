@@ -1,7 +1,10 @@
 from grok_discord.commands.models_catalog import (
+    ModelCatalog,
+    ModelInfo,
     filter_for_autocomplete,
     format_catalog,
     parse_grok_models_output,
+    resolve_model_id,
 )
 
 SAMPLE = """
@@ -54,6 +57,61 @@ def test_autocomplete_prefix_and_limit() -> None:
     empty = filter_for_autocomplete(cat, "")
     assert empty[0] == "grok-4.5"  # default first
     assert len(empty) <= 25
+
+
+def _resolve_catalog() -> ModelCatalog:
+    return ModelCatalog(
+        default_id="grok-4.5",
+        models=[
+            ModelInfo(id="grok-4.5", is_default=True),
+            ModelInfo(id="grok-4.6"),
+            ModelInfo(id="hub-claude-sonnet-5"),
+            ModelInfo(id="hub-claude-opus-5"),
+            ModelInfo(id="hub-gpt-5.6-sol"),
+            ModelInfo(id="hub-kimi-k2.6"),
+        ],
+        raw="",
+        fetched_at=0.0,
+    )
+
+
+def test_resolve_exact_and_hub_prefix() -> None:
+    cat = _resolve_catalog()
+    assert resolve_model_id(cat, "grok-4.5") == ("grok-4.5", ())
+    assert resolve_model_id(cat, "hub-claude-sonnet-5") == (
+        "hub-claude-sonnet-5",
+        (),
+    )
+    assert resolve_model_id(cat, "claude-sonnet-5") == (
+        "hub-claude-sonnet-5",
+        (),
+    )
+
+
+def test_resolve_unique_alias() -> None:
+    cat = _resolve_catalog()
+    assert resolve_model_id(cat, "sonnet") == ("hub-claude-sonnet-5", ())
+    assert resolve_model_id(cat, "opus") == ("hub-claude-opus-5", ())
+    assert resolve_model_id(cat, "kimi") == ("hub-kimi-k2.6", ())
+    assert resolve_model_id(cat, "claude sonnet") == ("hub-claude-sonnet-5", ())
+
+
+def test_resolve_grok_picks_default_among_family() -> None:
+    cat = _resolve_catalog()
+    assert resolve_model_id(cat, "grok") == ("grok-4.5", ())
+
+
+def test_resolve_ambiguous_family_stays_unresolved() -> None:
+    cat = _resolve_catalog()
+    model, candidates = resolve_model_id(cat, "claude")
+    assert model is None
+    assert "hub-claude-sonnet-5" in candidates
+    assert "hub-claude-opus-5" in candidates
+
+
+def test_resolve_unknown() -> None:
+    cat = _resolve_catalog()
+    assert resolve_model_id(cat, "not-a-model") == (None, ())
 
 
 def test_autocomplete_caps_at_25() -> None:

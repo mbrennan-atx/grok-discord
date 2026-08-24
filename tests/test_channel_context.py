@@ -11,6 +11,7 @@ def test_session_meta_rules_has_rules_string():
     assert "Discord" in meta["rules"]
     assert "grok-discord" in meta["rules"]
     assert "DISCORD_CHUNK" in meta["rules"]
+    assert "DISCORD_MODEL_SET" in meta["rules"]
     assert meta["rules"] == DISCORD_SESSION_RULES
 
 
@@ -33,6 +34,7 @@ def test_wrap_user_prompt_header_and_body():
     assert "parent_channel_id: 111" in out
     assert "guild_id: 222" in out
     assert "DISCORD_CHUNK" in out
+    assert "DISCORD_MODEL_SET" in out
     assert out.endswith("fix the vault")
     assert "</channel_context>\n\nfix the vault" in out
 

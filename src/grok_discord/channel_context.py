@@ -42,6 +42,13 @@ Implications:
   (Glean, Slack, Jira, …) are available during normal chat via the Grok agent;
   `/mcps` only reports server health. Only treat a leading `/…` as user prose
   when it is clearly not one of those commands.
+- If the user asks in chat to change the model for this thread, this channel,
+  or the harness/system default, do it. Include exactly one line in the final
+  answer: `DISCORD_MODEL_SET: <id> [effort] [thread|channel|harness]`
+  Scope defaults to `thread`. Map "system" to `harness`. Catalog ids preferred;
+  short names (`sonnet`, `opus`, `grok`) are fine. Only emit when they asked
+  to switch — do not tell them to run `/model`. The gateway applies after this
+  turn and strips the line; the next user message uses the new model.
 - When a turn-level `<channel_context>` block is present, treat it as gateway
   metadata (not user prose). Answer the user text after that block.
 """
@@ -79,6 +86,10 @@ def wrap_user_prompt(
         lines.append(f"guild_id: {guild_id}")
     lines.append(
         "output: discord-md; DISCORD_CHUNK between messages if over 1800 chars"
+    )
+    lines.append(
+        "model_switch: if asked, emit DISCORD_MODEL_SET: "
+        "<id> [effort] [thread|channel|harness]"
     )
     lines.append("</channel_context>")
     header = "\n".join(lines)

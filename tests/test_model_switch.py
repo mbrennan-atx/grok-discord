@@ -126,6 +126,8 @@ def test_parse_model_scope() -> None:
         None,
         "harness",
     )
+    assert parse("sonnet system") == ("sonnet", None, "harness")
+    assert parse("opus channel high") == ("opus", "high", "channel")
 
 
 @pytest.mark.asyncio
@@ -228,3 +230,55 @@ async def test_switch_still_happens_when_compaction_fails(
     record = await service.store.get(thread_id)
     assert record is not None
     assert record.model == "grok-4.5"
+
+
+@pytest.mark.asyncio
+async def test_switch_model_resolves_unique_alias(
+    service: SessionService,
+) -> None:
+    bot = GrokDiscordBot.__new__(GrokDiscordBot)
+    bot.sessions = service
+    bot.config = type("Cfg", (), {"grok_command": "grok"})()
+    thread_id = 31
+    await service.ensure_session(thread_id)
+
+    with patch(
+        "grok_discord.bot.fetch_catalog", new=AsyncMock(return_value=_fake_catalog())
+    ):
+        reply = await bot._switch_model(thread_id, "sonnet")
+
+    assert "✅" in reply
+    assert "hub-claude-5-sonnet" in reply
+    record = await service.store.get(thread_id)
+    assert record is not None
+    assert record.model == "hub-claude-5-sonnet"
+
+
+@pytest.mark.asyncio
+async def test_switch_model_ambiguous_alias_does_not_switch(
+    service: SessionService,
+) -> None:
+    bot = GrokDiscordBot.__new__(GrokDiscordBot)
+    bot.sessions = service
+    bot.config = type("Cfg", (), {"grok_command": "grok"})()
+    thread_id = 32
+    await service.ensure_session(thread_id)
+    catalog = ModelCatalog(
+        default_id="grok-4.5",
+        models=[
+            ModelInfo(id="grok-4.5", is_default=True),
+            ModelInfo(id="hub-claude-5-sonnet"),
+            ModelInfo(id="hub-claude-opus-5"),
+        ],
+        raw="",
+        fetched_at=0.0,
+    )
+
+    with patch("grok_discord.bot.fetch_catalog", new=AsyncMock(return_value=catalog)):
+        reply = await bot._switch_model(thread_id, "claude")
+
+    assert "❌" in reply
+    assert "more than one" in reply
+    record = await service.store.get(thread_id)
+    assert record is not None
+    assert record.model is None

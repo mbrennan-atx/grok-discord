@@ -110,7 +110,8 @@ def format_catalog(catalog: ModelCatalog, *, query: str | None = None) -> str:
     lines.append("")
     lines.append(
         "Set: `/model <id> [effort] [thread|channel|harness]` "
-        "(scope defaults to `thread`). Also `/effort high` on current model."
+        "(scope defaults to `thread`). Also `/effort high` on current model. "
+        "In chat: ask to switch, or emit `DISCORD_MODEL_SET: <id> [effort] [scope]`."
     )
     return "\n".join(lines)
 
@@ -135,6 +136,67 @@ def filter_for_autocomplete(
     prefix.sort(key=str.lower)
     substr.sort(key=str.lower)
     return (prefix + substr)[:limit]
+
+
+def resolve_model_id(
+    catalog: ModelCatalog, query: str
+) -> tuple[str | None, tuple[str, ...]]:
+    """Map a free-form name onto a catalog id.
+
+    Returns ``(id, ())`` on a unique hit, ``(None, candidates)`` when more
+    than one catalog id matches, or ``(None, ())`` when nothing matches.
+    Exact ids win. ``hub-`` is optional. Multiple hits collapse to the
+    catalog default only when the query is a prefix of that default id
+    (so ``grok`` picks the default Grok model; ``claude`` stays ambiguous
+    when both sonnet and opus are installed).
+    """
+    raw = (query or "").strip()
+    if not raw or not catalog.models:
+        return None, ()
+
+    ids = catalog.ids
+    lower_map = {i.lower(): i for i in ids}
+    key = re.sub(r"\s+", "-", raw.lower())
+
+    if key in lower_map:
+        return lower_map[key], ()
+    hub_key = key if key.startswith("hub-") else f"hub-{key}"
+    bare_key = key[4:] if key.startswith("hub-") else key
+    if hub_key in lower_map:
+        return lower_map[hub_key], ()
+    if bare_key in lower_map:
+        return lower_map[bare_key], ()
+
+    tokens = [t for t in re.split(r"[\s/_]+", raw.lower()) if t]
+    prefixes = [i for i in ids if i.lower().startswith(key)]
+    if len(prefixes) == 1:
+        return prefixes[0], ()
+
+    def _token_hit(mid: str) -> bool:
+        ml = mid.lower()
+        if key in ml:
+            return True
+        return bool(tokens) and all(t in ml for t in tokens)
+
+    hits = [i for i in ids if _token_hit(i)]
+    # Keep prefix matches even when they failed the substring/token pass.
+    seen = set(hits)
+    for item in prefixes:
+        if item not in seen:
+            hits.append(item)
+            seen.add(item)
+    if len(hits) == 1:
+        return hits[0], ()
+    if len(hits) > 1:
+        default = catalog.default_id
+        if (
+            default
+            and default in hits
+            and default.lower().startswith(key)
+        ):
+            return default, ()
+        return None, tuple(hits)
+    return None, ()
 
 
 async def run_grok_models(

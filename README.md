@@ -180,6 +180,14 @@ DISCORD_THREAD_TAG: <tag name>
 
 The gateway renames/tags the thread, strips those lines from the visible answer, and records both in SQLite so it stops re-prompting. If the model omits a tag, a keyword heuristic picks one (default **Quick ask**). After three misses, fallbacks force a title + tag so the loop ends.
 
+Asking in chat to change the model (this thread, this channel, or the harness/system default) is the same control-line pattern. The agent emits:
+
+```text
+DISCORD_MODEL_SET: <id> [effort] [thread|channel|harness]
+```
+
+The gateway applies `session/set_model` after that turn, persists the scoped default, and strips the line. Scope defaults to `thread`; `system` maps to `harness`. Short names (`sonnet`, `opus`, `grok`) resolve against `grok models` when unique.
+
 Long answers may also emit a standalone `DISCORD_CHUNK` line between Discord messages. Markers inside a fenced code block are ignored. A fence that fits in one message is never split; only a fence larger than ~1950 chars is close/reopened, and each piece is a complete fence (no empty ` ```lang ` / stray closer). Leftover prose is split on heading / paragraph / list boundaries. The marker is never shown to the user.
 
 `/new` clears stored title + tag (rename/tag re-prompt on the next message). Disable with `GROK_AUTO_RENAME_THREADS=0` / `GROK_AUTO_TAG_THREADS=0`.
@@ -239,7 +247,7 @@ CLI chats never see these.
 | `/session-info` | Grok session details (text alias: `/info`) |
 | `/context` | Context window breakdown |
 | `/compact [note]` | Compress history |
-| `/model [id] [effort] [scope]` | List CLI models, or set the model for `thread` (default), `channel`, or `harness`; the current thread switches immediately and the chosen default persists in SQLite |
+| `/model [id] [effort] [scope]` | List CLI models, or set the model for `thread` (default), `channel`, or `harness`; the current thread switches immediately and the chosen default persists in SQLite. Asking in chat also works (`DISCORD_MODEL_SET:`) |
 | `/effort [level]` | Show or set reasoning effort |
 | `/doctor` | Grok diagnostic report |
 

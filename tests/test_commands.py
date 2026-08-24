@@ -42,6 +42,7 @@ def test_help_text_lists_commands():
     assert "/restart" in text
     assert "/session-info" in text
     assert "/status" in text
+    assert "DISCORD_MODEL_SET" in text
     assert "1" in text and "2" in text
 
 
