@@ -63,6 +63,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _TEXT_CMD_RE = re.compile(r"^/([a-zA-Z][\w-]*)(?:\s+(.*))?$", re.DOTALL)
+_MODEL_SCOPES = ("thread", "channel", "harness")
 
 
 class GrokDiscordBot(commands.Bot):
@@ -179,21 +180,30 @@ class GrokDiscordBot(commands.Bot):
         )
         @app_commands.describe(
             name="Model id (autocomplete). Omit to list all available models.",
-            effort="Reasoning effort for this session (reasoning models only)",
+            effort="Reasoning effort for reasoning models",
+            scope="Apply to this thread, this channel, or the harness default",
         )
         @app_commands.choices(
             effort=[
                 app_commands.Choice(name=level, value=level)
                 for level in EFFORT_SLASH_CHOICES
-            ]
+            ],
+            scope=[
+                app_commands.Choice(name=scope, value=scope)
+                for scope in _MODEL_SCOPES
+            ],
         )
         async def model(
             interaction: discord.Interaction,
             name: str | None = None,
             effort: str | None = None,
+            scope: str | None = None,
         ) -> None:
             await self._slash_model(
-                interaction, name=name or "", effort=effort or ""
+                interaction,
+                name=name or "",
+                effort=effort or "",
+                scope=scope or "thread",
             )
 
         @model.autocomplete("name")
@@ -421,7 +431,9 @@ class GrokDiscordBot(commands.Bot):
             await reply("⏹ Cancelled." if ok else "Nothing to cancel.")
             return
         if cmd in {"new", "clear"}:
-            sid = await self.sessions.new_session(thread.id)
+            sid = await self.sessions.new_session(
+                thread.id, channel_id=thread.parent_id
+            )
             await self.sessions.store.clear_meta(thread.id)
             self._rename_attempts.pop(thread.id, None)
             await reply(f"🔄 New session `{sid}`.")
@@ -641,7 +653,9 @@ class GrokDiscordBot(commands.Bot):
         # catalog default (grok-4.6) is printed while the session runs
         # something else (seen: gpt-5.6-sol).
         try:
-            await self.sessions.ensure_session(thread.id)
+            await self.sessions.ensure_session(
+                thread.id, channel_id=thread.parent_id
+            )
         except Exception:
             logger.debug("ensure_session before model stamp failed", exc_info=True)
         model_id = await self._model_for_thread(thread.id)
@@ -743,7 +757,10 @@ class GrokDiscordBot(commands.Bot):
         try:
             # Don't hold typing for the whole turn (can last minutes); pulse via heartbeat.
             result = await self.sessions.run_turn(
-                thread.id, prompt, on_update=on_update
+                thread.id,
+                prompt,
+                channel_id=thread.parent_id,
+                on_update=on_update,
             )
         except Exception as exc:
             logger.exception("Turn failed in thread %s", thread.id)
@@ -906,7 +923,9 @@ class GrokDiscordBot(commands.Bot):
         if thread is None:
             return
         await interaction.response.defer()
-        sid = await self.sessions.new_session(thread.id)
+        sid = await self.sessions.new_session(
+            thread.id, channel_id=thread.parent_id
+        )
         # Allow rename/tag prompt again on the next user message after /new
         await self.sessions.store.clear_meta(thread.id)
         self._rename_attempts.pop(thread.id, None)
@@ -1000,6 +1019,7 @@ class GrokDiscordBot(commands.Bot):
         *,
         name: str = "",
         effort: str = "",
+        scope: str = "thread",
     ) -> None:
         if not await self._gate(interaction):
             return
@@ -1026,7 +1046,13 @@ class GrokDiscordBot(commands.Bot):
                 f"Use one of: {', '.join(EFFORT_SLASH_CHOICES)}."
             )
             return
-        result = await self._switch_model(thread.id, model_id, effort=level)
+        result = await self._switch_model(
+            thread.id,
+            model_id,
+            effort=level,
+            scope=scope,
+            channel_id=thread.parent_id,
+        )
         await interaction.followup.send(result)
 
     async def _slash_effort(
@@ -1057,12 +1083,28 @@ class GrokDiscordBot(commands.Bot):
             for chunk in chunk_message(text) or ["_No models._"]:
                 await reply(chunk)
             return
-        model_id, effort = parse_model_and_effort(arg)
+        model_id, effort, scope = self._parse_model_scope(arg)
         if not model_id:
-            await reply("❌ Usage: `/model <id> [effort]`")
+            await reply("❌ Usage: `/model <id> [effort] [thread|channel|harness]`")
             return
-        result = await self._switch_model(thread.id, model_id, effort=effort)
+        result = await self._switch_model(
+            thread.id,
+            model_id,
+            effort=effort,
+            scope=scope,
+            channel_id=thread.parent_id,
+        )
         await reply(result)
+
+    @staticmethod
+    def _parse_model_scope(arg: str) -> tuple[str, str | None, str]:
+        text = (arg or "").strip()
+        scope = "thread"
+        parts = text.split()
+        if parts and parts[-1].lower() in _MODEL_SCOPES:
+            scope = parts.pop().lower()
+        model_id, effort = parse_model_and_effort(" ".join(parts))
+        return model_id, effort, scope
 
     async def _reply_effort_command(
         self,
@@ -1080,6 +1122,8 @@ class GrokDiscordBot(commands.Bot):
         model_id: str,
         *,
         effort: str | None = None,
+        scope: str = "thread",
+        channel_id: int | None = None,
     ) -> str:
         """Validate ``model_id`` and switch via ``session/set_model``.
 
@@ -1106,7 +1150,11 @@ class GrokDiscordBot(commands.Bot):
 
         try:
             switch = await self.sessions.switch_model(
-                thread_id, model_id, effort=effort
+                thread_id,
+                model_id,
+                effort=effort,
+                scope=scope,
+                channel_id=channel_id,
             )
         except AcpError as exc:
             logger.warning(
@@ -1116,10 +1164,14 @@ class GrokDiscordBot(commands.Bot):
                 exc,
             )
             return f"❌ Could not switch to `{model_id}`: {exc}"
-        line = f"✅ Switched to `{switch.model_id}`"
+        line = f"✅ Set `{scope}` model to `{switch.model_id}`"
         if effort:
             line += f" · effort `{effort}`"
         line += "."
+        if switch.active_model and switch.active_model != switch.model_id:
+            line += (
+                f"\nThis thread keeps its thread override `{switch.active_model}`."
+            )
         if switch.compaction == "compacted":
             line += (
                 "\nCompacted this thread's history first — Grok rejects "

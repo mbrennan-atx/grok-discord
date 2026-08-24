@@ -176,6 +176,82 @@ async def test_new_session_keeps_previous_model(service: SessionService) -> None
     assert record.effort == "high"
 
 
+@pytest.mark.asyncio
+async def test_channel_and_harness_defaults_apply_to_new_threads(
+    service: SessionService,
+) -> None:
+    await service.store.set_model_setting("harness", "hub-claude-opus-5")
+    await service.ensure_session(60, channel_id=700)
+    harness_record = await service.store.get(60)
+    assert harness_record is not None
+    assert harness_record.model == "hub-claude-opus-5"
+    assert harness_record.channel_id == 700
+
+    await service.store.set_model_setting("channel:700", "hub-gpt-5.6-sol", "high")
+    await service.ensure_session(61, channel_id=700)
+    channel_record = await service.store.get(61)
+    assert channel_record is not None
+    assert channel_record.model == "hub-gpt-5.6-sol"
+    assert channel_record.effort == "high"
+
+
+@pytest.mark.asyncio
+async def test_scope_change_switches_current_thread_and_sets_default(
+    service: SessionService,
+) -> None:
+    await service.ensure_session(70, channel_id=800)
+    await service.switch_model(
+        70,
+        "hub-claude-opus-5",
+        scope="channel",
+        channel_id=800,
+    )
+    current = await service.store.get(70)
+    assert current is not None
+    assert current.model == "hub-claude-opus-5"
+    assert current.model_override is None
+
+    await service.ensure_session(71, channel_id=800)
+    sibling = await service.store.get(71)
+    assert sibling is not None
+    assert sibling.model == "hub-claude-opus-5"
+
+
+@pytest.mark.asyncio
+async def test_thread_override_wins_when_setting_channel_default(
+    service: SessionService,
+) -> None:
+    await service.ensure_session(80, channel_id=900)
+    await service.switch_model(
+        80,
+        "hub-claude-opus-5",
+        effort="high",
+        scope="thread",
+        channel_id=900,
+    )
+    result = await service.switch_model(
+        80,
+        "hub-gpt-5.6-sol",
+        effort="low",
+        scope="channel",
+        channel_id=900,
+    )
+    assert result.model_id == "hub-gpt-5.6-sol"
+    assert result.active_model == "hub-claude-opus-5"
+    current = await service.store.get(80)
+    assert current is not None
+    assert current.model == "hub-claude-opus-5"
+    assert current.effort == "high"
+    assert current.model_override == "hub-claude-opus-5"
+    assert current.effort_override == "high"
+
+    await service.ensure_session(81, channel_id=900)
+    sibling = await service.store.get(81)
+    assert sibling is not None
+    assert sibling.model == "hub-gpt-5.6-sol"
+    assert sibling.effort == "low"
+
+
 def test_discover_session_model_reads_summary(tmp_path: Path) -> None:
     cwd = tmp_path / "proj"
     cwd.mkdir()

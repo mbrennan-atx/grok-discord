@@ -34,6 +34,7 @@ class ModelSwitch:
 
     model_id: str
     compaction: CompactionOutcome = "not_needed"
+    active_model: str | None = None
 
 
 def model_family(model_id: str | None) -> str | None:
@@ -143,15 +144,28 @@ class SessionService:
             return None
         return session_meta_rules()
 
-    async def ensure_session(self, thread_id: int, *, cwd: Path | None = None) -> str:
+    async def ensure_session(
+        self,
+        thread_id: int,
+        *,
+        cwd: Path | None = None,
+        channel_id: int | None = None,
+    ) -> str:
         await self.broker.start()
         record = await self.store.get(thread_id)
         work_cwd = Path(record.cwd) if record else (cwd or self.default_cwd)
         work_cwd = work_cwd.expanduser().resolve()
 
         if record is None:
+            model, effort, _ = await self.store.model_preference(
+                thread_id, channel_id
+            )
             return await self._create_and_pin(
-                thread_id, work_cwd, model=None, effort=None
+                thread_id,
+                work_cwd,
+                model=model,
+                effort=effort,
+                channel_id=channel_id,
             )
 
         # Prefer resume; fall back to load; last resort new session
@@ -172,19 +186,34 @@ class SessionService:
                 exc,
             )
             self._pinned.discard(thread_id)
+            desired_model, desired_effort, _ = await self.store.model_preference(
+                thread_id, channel_id
+            )
             return await self._create_and_pin(
                 thread_id,
                 work_cwd,
-                model=record.model,
-                effort=record.effort,
+                model=desired_model,
+                effort=desired_effort,
+                channel_id=channel_id or record.channel_id,
             )
 
+        if channel_id is not None and record.channel_id != channel_id:
+            await self.store.save(
+                thread_id, record.session_id, str(work_cwd), channel_id=channel_id
+            )
+            record = await self.store.get(thread_id)
+            assert record is not None
+        desired_model, desired_effort, _ = await self.store.model_preference(
+            thread_id, channel_id
+        )
         await self._sync_live_model(
             thread_id,
             record.session_id,
             work_cwd,
-            stored_model=record.model,
-            stored_effort=record.effort,
+            stored_model=desired_model,
+            stored_effort=desired_effort,
+            current_model=record.model,
+            current_effort=record.effort,
         )
         return record.session_id
 
@@ -193,6 +222,7 @@ class SessionService:
         thread_id: int,
         prompt: str,
         *,
+        channel_id: int | None = None,
         on_update: UpdateCallback | None = None,
     ) -> TurnResult:
         if thread_id in self._busy:
@@ -201,7 +231,9 @@ class SessionService:
         async with self._global_sem:
             self._busy.add(thread_id)
             try:
-                session_id = await self.ensure_session(thread_id)
+                session_id = await self.ensure_session(
+                    thread_id, channel_id=channel_id
+                )
                 result = await self.broker.prompt_turn(
                     session_id, prompt, on_update=on_update
                 )
@@ -222,6 +254,8 @@ class SessionService:
         model_id: str,
         *,
         effort: str | None = None,
+        scope: str = "thread",
+        channel_id: int | None = None,
     ) -> ModelSwitch:
         """Switch this thread's live ACP session to ``model_id``.
 
@@ -232,22 +266,56 @@ class SessionService:
         Switching a session that already holds non-Grok history to a Grok
         model compacts the history first — see ``_compact_history``.
         """
-        session_id = await self.ensure_session(thread_id)
+        if scope not in {"thread", "channel", "harness"}:
+            raise ValueError(f"unknown model scope: {scope}")
+        if scope == "channel" and channel_id is None:
+            raise ValueError("channel scope requires a channel id")
+
+        session_id = await self.ensure_session(thread_id, channel_id=channel_id)
         record = await self.store.get(thread_id)
-        previous = record.model if record else None
+        active_model = record.model if record else None
+        model_to_apply = model_id
+        effort_to_apply = effort
+        if scope != "thread" and record and record.model_override:
+            model_to_apply = record.model_override
+            effort_to_apply = record.effort_override
+
         compaction: CompactionOutcome = "not_needed"
-        if needs_history_compaction(previous, model_id):
-            compaction = await self._compact_history(session_id)
-        resolved = await self.broker.set_model(
-            session_id, model_id, effort=effort
-        )
+        if model_to_apply != active_model:
+            if needs_history_compaction(active_model, model_to_apply):
+                compaction = await self._compact_history(session_id)
+            active_model = await self.broker.set_model(
+                session_id, model_to_apply, effort=effort_to_apply
+            )
+
         record = await self.store.get(thread_id)
         cwd = record.cwd if record else str(self.default_cwd)
         await self.store.save(
-            thread_id, session_id, cwd, model=resolved, effort=effort
+            thread_id,
+            session_id,
+            cwd,
+            model=active_model,
+            effort=effort_to_apply,
+            channel_id=channel_id,
         )
+        if scope == "thread":
+            resolved_channel = channel_id or (record.channel_id if record else None)
+            await self.store.set_thread_override(
+                thread_id, resolved_channel, model_id, effort
+            )
+        elif scope == "channel":
+            assert channel_id is not None
+            await self.store.set_model_setting(
+                f"channel:{channel_id}", model_id, effort
+            )
+        else:
+            await self.store.set_model_setting("harness", model_id, effort)
         self._pinned.add(thread_id)
-        return ModelSwitch(model_id=resolved, compaction=compaction)
+        return ModelSwitch(
+            model_id=model_id,
+            compaction=compaction,
+            active_model=active_model,
+        )
 
     async def _compact_history(self, session_id: str) -> CompactionOutcome:
         """Compact the session before a cross-provider switch to a Grok model.
@@ -302,7 +370,13 @@ class SessionService:
         await self.broker.cancel(record.session_id)
         return True
 
-    async def new_session(self, thread_id: int, *, cwd: Path | None = None) -> str:
+    async def new_session(
+        self,
+        thread_id: int,
+        *,
+        cwd: Path | None = None,
+        channel_id: int | None = None,
+    ) -> str:
         """Close current ACP session (if any) and start fresh."""
         await self.broker.start()
         record = await self.store.get(thread_id)
@@ -316,14 +390,16 @@ class SessionService:
                 pass
             await self.broker.session_close(record.session_id)
 
-        previous_model = record.model if record else None
-        previous_effort = record.effort if record else None
+        desired_model, desired_effort, _ = await self.store.model_preference(
+            thread_id, channel_id
+        )
         self._pinned.discard(thread_id)
         return await self._create_and_pin(
             thread_id,
             work_cwd,
-            model=previous_model,
-            effort=previous_effort,
+            model=desired_model,
+            effort=desired_effort,
+            channel_id=channel_id or (record.channel_id if record else None),
         )
 
     async def status(self, thread_id: int) -> dict[str, object]:
@@ -352,6 +428,7 @@ class SessionService:
         *,
         model: str | None,
         effort: str | None,
+        channel_id: int | None,
     ) -> str:
         session_id = await self.broker.session_new(
             work_cwd, meta=self._new_session_meta()
@@ -369,6 +446,7 @@ class SessionService:
             str(work_cwd),
             model=pinned,
             effort=effort,
+            channel_id=channel_id,
         )
         self._pinned.add(thread_id)
         return session_id
@@ -381,8 +459,14 @@ class SessionService:
         *,
         stored_model: str | None,
         stored_effort: str | None,
+        current_model: str | None,
+        current_effort: str | None,
     ) -> None:
-        if thread_id in self._pinned:
+        if (
+            thread_id in self._pinned
+            and stored_model == current_model
+            and stored_effort == current_effort
+        ):
             return
         pinned = await self._pin_or_discover(
             session_id,

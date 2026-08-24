@@ -9,22 +9,26 @@ import aiosqlite
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS threads (
-    thread_id   INTEGER PRIMARY KEY,
-    session_id  TEXT    NOT NULL,
-    cwd         TEXT    NOT NULL,
-    model       TEXT,
-    title       TEXT,
-    tag         TEXT,
+    thread_id      INTEGER PRIMARY KEY,
+    session_id     TEXT    NOT NULL,
+    cwd            TEXT    NOT NULL,
+    model          TEXT,
+    title          TEXT,
+    tag            TEXT,
+    effort         TEXT,
+    channel_id     INTEGER,
+    model_override  TEXT,
+    effort_override TEXT,
+    created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+    updated_at     TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS model_settings (
+    scope       TEXT PRIMARY KEY,
+    model       TEXT NOT NULL,
     effort      TEXT,
-    created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
-    updated_at  TEXT    NOT NULL DEFAULT (datetime('now'))
+    updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 """
-
-_MIGRATIONS = (
-    "ALTER TABLE threads ADD COLUMN tag TEXT",
-    "ALTER TABLE threads ADD COLUMN effort TEXT",
-)
 
 
 @dataclass
@@ -35,6 +39,15 @@ class ThreadRecord:
     model: str | None
     title: str | None
     tag: str | None = None
+    effort: str | None = None
+    channel_id: int | None = None
+    model_override: str | None = None
+    effort_override: str | None = None
+
+
+@dataclass(frozen=True)
+class ModelSetting:
+    model: str
     effort: str | None = None
 
 
@@ -60,6 +73,12 @@ class ThreadStore:
             await self._db.execute("ALTER TABLE threads ADD COLUMN tag TEXT")
         if "effort" not in cols:
             await self._db.execute("ALTER TABLE threads ADD COLUMN effort TEXT")
+        if "channel_id" not in cols:
+            await self._db.execute("ALTER TABLE threads ADD COLUMN channel_id INTEGER")
+        if "model_override" not in cols:
+            await self._db.execute("ALTER TABLE threads ADD COLUMN model_override TEXT")
+        if "effort_override" not in cols:
+            await self._db.execute("ALTER TABLE threads ADD COLUMN effort_override TEXT")
 
     async def close(self) -> None:
         if self._db is not None:
@@ -73,7 +92,8 @@ class ThreadStore:
 
     async def get(self, thread_id: int) -> ThreadRecord | None:
         cur = await self._conn().execute(
-            "SELECT thread_id, session_id, cwd, model, title, tag, effort "
+            "SELECT thread_id, session_id, cwd, model, title, tag, effort, "
+            "channel_id, model_override, effort_override "
             "FROM threads WHERE thread_id = ?",
             (thread_id,),
         )
@@ -90,6 +110,13 @@ class ThreadStore:
             title=row["title"],
             tag=row["tag"],
             effort=row["effort"] if "effort" in keys else None,
+            channel_id=row["channel_id"] if "channel_id" in keys else None,
+            model_override=(
+                row["model_override"] if "model_override" in keys else None
+            ),
+            effort_override=(
+                row["effort_override"] if "effort_override" in keys else None
+            ),
         )
 
     async def save(
@@ -102,11 +129,16 @@ class ThreadStore:
         title: str | None = None,
         tag: str | None = None,
         effort: str | None = None,
+        channel_id: int | None = None,
+        model_override: str | None = None,
     ) -> None:
         await self._conn().execute(
             """
-            INSERT INTO threads (thread_id, session_id, cwd, model, title, tag, effort)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO threads (
+                thread_id, session_id, cwd, model, title, tag, effort,
+                channel_id, model_override
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(thread_id) DO UPDATE SET
                 session_id = excluded.session_id,
                 cwd = excluded.cwd,
@@ -114,11 +146,90 @@ class ThreadStore:
                 title = COALESCE(excluded.title, threads.title),
                 tag = COALESCE(excluded.tag, threads.tag),
                 effort = COALESCE(excluded.effort, threads.effort),
+                channel_id = COALESCE(excluded.channel_id, threads.channel_id),
+                model_override = COALESCE(
+                    excluded.model_override, threads.model_override
+                ),
                 updated_at = datetime('now')
             """,
-            (thread_id, session_id, cwd, model, title, tag, effort),
+            (
+                thread_id,
+                session_id,
+                cwd,
+                model,
+                title,
+                tag,
+                effort,
+                channel_id,
+                model_override,
+            ),
         )
         await self._conn().commit()
+
+    async def set_thread_override(
+        self,
+        thread_id: int,
+        channel_id: int | None,
+        model: str,
+        effort: str | None = None,
+    ) -> None:
+        await self._conn().execute(
+            """
+            UPDATE threads
+            SET channel_id = ?, model_override = ?, effort_override = ?,
+                updated_at = datetime('now')
+            WHERE thread_id = ?
+            """,
+            (channel_id, model, effort, thread_id),
+        )
+        await self._conn().commit()
+
+    async def set_model_setting(
+        self,
+        scope: str,
+        model: str,
+        effort: str | None = None,
+    ) -> None:
+        await self._conn().execute(
+            """
+            INSERT INTO model_settings (scope, model, effort)
+            VALUES (?, ?, ?)
+            ON CONFLICT(scope) DO UPDATE SET
+                model = excluded.model,
+                effort = excluded.effort,
+                updated_at = datetime('now')
+            """,
+            (scope, model, effort),
+        )
+        await self._conn().commit()
+
+    async def get_model_setting(self, scope: str) -> ModelSetting | None:
+        cur = await self._conn().execute(
+            "SELECT model, effort FROM model_settings WHERE scope = ?",
+            (scope,),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        return ModelSetting(model=row["model"], effort=row["effort"])
+
+    async def model_preference(
+        self,
+        thread_id: int,
+        channel_id: int | None = None,
+    ) -> tuple[str | None, str | None, str]:
+        record = await self.get(thread_id)
+        if record and record.model_override:
+            return record.model_override, record.effort_override, "thread"
+        resolved_channel = channel_id or (record.channel_id if record else None)
+        if resolved_channel is not None:
+            setting = await self.get_model_setting(f"channel:{resolved_channel}")
+            if setting:
+                return setting.model, setting.effort, "channel"
+        setting = await self.get_model_setting("harness")
+        if setting:
+            return setting.model, setting.effort, "harness"
+        return None, None, "configuration"
 
     async def set_title(self, thread_id: int, title: str) -> None:
         """Record the Discord thread title we applied (skips rename re-prompt)."""

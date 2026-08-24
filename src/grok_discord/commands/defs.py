@@ -117,8 +117,8 @@ def help_text(*, home_channel_ids: frozenset[int]) -> str:
         "• `/status` — gateway session map (id, cwd, model, busy)",
         "• `/restart` — restart this gateway (systemd)",
         "• `/mcps [name]` — MCP server health (via `grok mcp doctor`)",
-        "• `/model [id] [effort]` — list models, or switch this thread "
-        "(optional effort: low/medium/high/xhigh/…)",
+        "• `/model [id] [effort] [scope]` — list models, or set the thread, "
+        "channel, or harness default model",
         "• `/effort [level]` — show or set reasoning effort on current model",
         "• `/help` — this message",
         "",

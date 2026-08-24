@@ -60,7 +60,10 @@ async def test_switch_model_valid_id_switches_and_confirms(
 
     with patch("grok_discord.bot.fetch_catalog", new=AsyncMock(return_value=_fake_catalog())):
         reply = await bot._switch_model(
-            thread_id, "hub-claude-5-sonnet", effort="high"
+            thread_id,
+            "hub-claude-5-sonnet",
+            effort="high",
+            channel_id=99,
         )
 
     assert "✅" in reply
@@ -112,6 +115,17 @@ async def test_switch_model_unknown_id_hard_fails_without_chat_fallback(
 )
 def test_needs_history_compaction(previous, target, expected) -> None:
     assert needs_history_compaction(previous, target) is expected
+
+
+def test_parse_model_scope() -> None:
+    parse = GrokDiscordBot._parse_model_scope
+    assert parse("grok-4.6") == ("grok-4.6", None, "thread")
+    assert parse("grok-4.6 high channel") == ("grok-4.6", "high", "channel")
+    assert parse("hub-claude-opus-5 harness") == (
+        "hub-claude-opus-5",
+        None,
+        "harness",
+    )
 
 
 @pytest.mark.asyncio

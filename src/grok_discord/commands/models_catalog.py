@@ -109,8 +109,8 @@ def format_catalog(catalog: ModelCatalog, *, query: str | None = None) -> str:
         lines.append(f"{mark} `{m.id}`{tag}")
     lines.append("")
     lines.append(
-        "Switch: `/model <id>` · with effort: `/model <id> high` "
-        "(or slash `effort` option). Also `/effort high` on current model."
+        "Set: `/model <id> [effort] [thread|channel|harness]` "
+        "(scope defaults to `thread`). Also `/effort high` on current model."
     )
     return "\n".join(lines)
 
