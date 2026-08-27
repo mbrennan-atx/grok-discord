@@ -19,6 +19,14 @@ def test_passthrough_with_args():
     assert resolve_passthrough_prompt("effort", "high") is None
     assert resolve_passthrough_prompt("context") == "/context"
     assert resolve_passthrough_prompt("doctor") == "/doctor"
+    assert resolve_passthrough_prompt("workflows") == "/workflows"
+    assert (
+        resolve_passthrough_prompt("workflow", "pause review-changes")
+        == "/workflow pause review-changes"
+    )
+    assert resolve_passthrough_prompt("wf", "stop review-changes-2") == (
+        "/workflow stop review-changes-2"
+    )
 
 
 def test_unknown_passthrough():
@@ -35,12 +43,17 @@ def test_text_commands_include_gateway_and_passthrough():
     assert "model" in TEXT_COMMANDS
     assert "models" in TEXT_COMMANDS
     assert "effort" in TEXT_COMMANDS
+    assert "workflows" in TEXT_COMMANDS
+    assert "workflow" in TEXT_COMMANDS
+    assert "wf" in TEXT_COMMANDS
 
 
 def test_help_text_lists_commands():
     text = help_text(home_channel_ids=frozenset({1, 2}))
     assert "/restart" in text
     assert "/session-info" in text
+    assert "/workflows" in text
+    assert "/workflow" in text
     assert "/status" in text
     assert "DISCORD_MODEL_SET" in text
     assert "1" in text and "2" in text

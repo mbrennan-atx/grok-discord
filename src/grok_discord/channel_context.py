@@ -38,7 +38,8 @@ Implications:
 - Do not assume interactive terminal UX (no keybinds, no full-screen TUI).
 - Gateway slash commands (`/stop`, `/new`, `/status`, `/restart`, `/mcps`,
   `/help`, and Grok passthroughs like `/session-info`, `/context`, `/compact`,
-  `/model`, `/effort`, `/doctor`) are handled by the gateway. MCP **tools**
+  `/model`, `/effort`, `/doctor`, `/workflows`, `/workflow`) are handled by
+  the gateway. MCP **tools**
   (Glean, Slack, Jira, …) are available during normal chat via the Grok agent;
   `/mcps` only reports server health. Only treat a leading `/…` as user prose
   when it is clearly not one of those commands.

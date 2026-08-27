@@ -539,7 +539,7 @@ class AcpBroker:
                                 f"RPC idle timeout: session/prompt "
                                 f"(no tool completion or agent output for "
                                 f"{idle_s:.0f}s)"
-                            )
+                            ) from None
                         # Periodic heartbeat so Discord status doesn't look frozen
                         # during long tool/model phases with no session/update traffic.
                         # Heartbeats intentionally do NOT reset last_progress.

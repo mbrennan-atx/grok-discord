@@ -247,6 +247,27 @@ class GrokDiscordBot(commands.Bot):
         async def doctor(interaction: discord.Interaction) -> None:
             await self._slash_passthrough(interaction, "doctor")
 
+        @self.tree.command(
+            name="workflows",
+            description="List or inspect Grok workflow runs (text, not the TUI dashboard)",
+        )
+        async def workflows(interaction: discord.Interaction) -> None:
+            await self._slash_passthrough(interaction, "workflows")
+
+        @self.tree.command(
+            name="workflow",
+            description="Launch or manage a Grok workflow",
+        )
+        @app_commands.describe(
+            args="Name, JSON args, or pause|resume|stop|save <run>",
+        )
+        async def workflow(
+            interaction: discord.Interaction, args: str | None = None
+        ) -> None:
+            await self._slash_passthrough(
+                interaction, "workflow", arg=args or ""
+            )
+
         # Ensure catalog and registered set stay aligned (tests + future adds).
         registered = {c.name for c in self.tree.get_commands()}
         expected = {

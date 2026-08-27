@@ -68,6 +68,19 @@ GROK_PASSTHROUGH: tuple[PassthroughCmd, ...] = (
         grok_name="doctor",
         description="Grok environment / terminal diagnostic report",
     ),
+    PassthroughCmd(
+        name="workflows",
+        grok_name="workflows",
+        description="List or inspect Grok workflow runs (TUI dashboard is text-only here)",
+    ),
+    PassthroughCmd(
+        name="workflow",
+        grok_name="workflow",
+        description="Launch or manage a Grok workflow (pause/resume/stop/save)",
+        arg_name="args",
+        arg_description="Name, JSON args, or pause|resume|stop|save <run>",
+        text_aliases=("wf",),
+    ),
 )
 
 _PASSTHROUGH_BY_NAME: dict[str, PassthroughCmd] = {}

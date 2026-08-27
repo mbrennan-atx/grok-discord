@@ -250,6 +250,8 @@ CLI chats never see these.
 | `/model [id] [effort] [scope]` | List CLI models, or set the model for `thread` (default), `channel`, or `harness`; the current thread switches immediately and the chosen default persists in SQLite. Asking in chat also works (`DISCORD_MODEL_SET:`) |
 | `/effort [level]` | Show or set reasoning effort |
 | `/doctor` | Grok diagnostic report |
+| `/workflows` | Forward `/workflows` (TUI dashboard is text-only over ACP) |
+| `/workflow [args]` | Launch or manage a run (`pause`/`resume`/`stop`/`save`); text alias `/wf` |
 
 With `GROK_TEXT_SLASH=1`, the same verbs work as message prefixes.
 

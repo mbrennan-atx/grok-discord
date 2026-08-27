@@ -160,7 +160,9 @@ for line in sys.stdin:
         pass
     elif method == "session/prompt":
         s = str(params.get("sessionId"))
-        notify("session/update", {"sessionId": s, "update": {"sessionUpdate":"tool_call","toolCallId":"t1","title":"hang","kind":"other","status":"pending"}})
+        notify("session/update", {"sessionId": s, "update": {
+            "sessionUpdate":"tool_call","toolCallId":"t1","title":"hang",
+            "kind":"other","status":"pending"}})
         # never complete tool, never reply — idle timeout must fire
     else:
         if req_id is not None:
@@ -216,10 +218,16 @@ for line in sys.stdin:
         s = str(params.get("sessionId"))
         for i in range(2):
             tid = f"t{i}"
-            notify("session/update", {"sessionId": s, "update": {"sessionUpdate":"tool_call","toolCallId":tid,"title":f"tool-{i}","kind":"other","status":"pending"}})
+            notify("session/update", {"sessionId": s, "update": {
+                "sessionUpdate":"tool_call","toolCallId":tid,
+                "title":f"tool-{i}","kind":"other","status":"pending"}})
             time.sleep(0.45)
-            notify("session/update", {"sessionId": s, "update": {"sessionUpdate":"tool_call_update","toolCallId":tid,"status":"completed"}})
-        notify("session/update", {"sessionId": s, "update": {"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"done after tools"}}})
+            notify("session/update", {"sessionId": s, "update": {
+                "sessionUpdate":"tool_call_update","toolCallId":tid,
+                "status":"completed"}})
+        notify("session/update", {"sessionId": s, "update": {
+            "sessionUpdate":"agent_message_chunk","messageId":"m1",
+            "content":{"type":"text","text":"done after tools"}}})
         reply({"stopReason":"end_turn"})
     else:
         if req_id is not None:
